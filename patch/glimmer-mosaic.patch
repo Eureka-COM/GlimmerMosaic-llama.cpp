@@ -1,0 +1,4786 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -213,6 +213,11 @@
+ # 3rd-party
+ #
+ 
++option(LLAMA_GLIMMER "Enable GlimmerMosaic document mode in llama-cli and llama-server" OFF)
++if(LLAMA_GLIMMER)
++    set(CMAKE_POSITION_INDEPENDENT_CODE ON)
++endif()
++
+ if (LLAMA_USE_SYSTEM_GGML)
+     message(STATUS "Using system-provided libggml, skipping ggml build")
+     find_package(ggml REQUIRED)
+@@ -254,6 +259,9 @@
+ 
+ if (LLAMA_BUILD_COMMON AND LLAMA_BUILD_TOOLS)
+     add_subdirectory(tools)
++    if(LLAMA_GLIMMER)
++        include(tools/glimmer/attach.cmake)
++    endif()
+ endif()
+ 
+ if (LLAMA_BUILD_APP)
+diff --git a/src/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
+--- a/src/llama-kv-cache.cpp
++++ b/src/llama-kv-cache.cpp
+@@ -1,4 +1,7 @@
+ #include "llama-kv-cache.h"
++#ifdef LLAMA_GLIMMER
++#include "../tools/glimmer/native/mask.hpp"
++#endif
+ 
+ #include "llama-impl.h"
+ #include "llama-io.h"
+@@ -1968,7 +1971,11 @@
+                 if (!alibi) {
+                     if (!prev) {
+                         // record all cells for which: p0 >= seq_pos_min[seq_id] - n_swa - 32
+-                        if (p0 + (int32_t) (n_swa + 32) >= seq_pos_min[seq_id]) {
++                        if (
++#ifdef LLAMA_GLIMMER
++                            (!swa && gm::current.active) ||
++#endif
++                            p0 + (int32_t) (n_swa + 32) >= seq_pos_min[seq_id]) {
+                             idxs.push_back(c);
+                         }
+                     }
+@@ -1992,6 +1999,9 @@
+                     }
+                 }
+ 
++#ifdef LLAMA_GLIMMER
++                if (!swa && gm::current.active && gm::hide(p0, p1)) { goto skip; }
++#endif
+                 // apply SWA if any
+                 if (swa) {
+                     // see llama_non_causal_type
+diff --git a/tools/cli/main.cpp b/tools/cli/main.cpp
+--- a/tools/cli/main.cpp
++++ b/tools/cli/main.cpp
+@@ -1,5 +1,13 @@
+ int llama_cli(int argc, char ** argv);
+ 
++#ifdef LLAMA_GLIMMER
++#include <cstring>
++int glimmer_main(int argc, char ** argv);
++#endif
++
+ int main(int argc, char ** argv) {
++#ifdef LLAMA_GLIMMER
++    if (argc > 1 && std::strcmp(argv[1], "--glimmer") == 0) { return glimmer_main(argc, argv); }
++#endif
+     return llama_cli(argc, argv);
+ }
+diff --git a/tools/server/main.cpp b/tools/server/main.cpp
+--- a/tools/server/main.cpp
++++ b/tools/server/main.cpp
+@@ -1,5 +1,13 @@
+ int llama_server(int argc, char ** argv);
+ 
++#ifdef LLAMA_GLIMMER
++#include <cstring>
++int glimmer_main(int argc, char ** argv);
++#endif
++
+ int main(int argc, char ** argv) {
++#ifdef LLAMA_GLIMMER
++    if (argc > 1 && std::strcmp(argv[1], "--glimmer") == 0) { return glimmer_main(argc, argv); }
++#endif
+     return llama_server(argc, argv);
+ }
+diff --git a/tools/glimmer/attach.cmake b/tools/glimmer/attach.cmake
+new file mode 100644
+--- /dev/null
++++ b/tools/glimmer/attach.cmake
+@@ -0,0 +1,77 @@
++# Glimmer opt-in integration, included after add_subdirectory(tools) when LLAMA_GLIMMER is ON.
++set(src "${CMAKE_CURRENT_LIST_DIR}")
++
++if(BUILD_SHARED_LIBS)
++    message(FATAL_ERROR
++        "Glimmer requires static llama: configure with -DBUILD_SHARED_LIBS=OFF "
++        "-DCMAKE_POSITION_INDEPENDENT_CODE=ON (PIC is needed to link static llama into shared gmreader).")
++endif()
++if(NOT CMAKE_POSITION_INDEPENDENT_CODE)
++    message(FATAL_ERROR
++        "Glimmer links static llama into shared gmreader; reconfigure with "
++        "-DBUILD_SHARED_LIBS=OFF -DCMAKE_POSITION_INDEPENDENT_CODE=ON.")
++endif()
++
++find_package(Python3 3.10 REQUIRED COMPONENTS Interpreter Development.Embed)
++
++set(_glimmer_numpy_check [=[
++import re, sys
++import numpy
++v = tuple(int(x) for x in re.findall(r"\d+", numpy.__version__)[:2])
++sys.exit(0 if v >= (1, 26) else 1)
++]=])
++execute_process(
++    COMMAND "${Python3_EXECUTABLE}" -I -c "${_glimmer_numpy_check}"
++    RESULT_VARIABLE _glimmer_numpy_rc
++    OUTPUT_QUIET ERROR_QUIET)
++if(NOT _glimmer_numpy_rc STREQUAL "0")
++    message(FATAL_ERROR
++        "Glimmer needs numpy >= 1.26 importable by ${Python3_EXECUTABLE}.\n"
++        "Install it with: \"${Python3_EXECUTABLE}\" -m pip install \"numpy>=1.26\"\n"
++        "or pass -DPython3_EXECUTABLE=/path/to/python for a Python 3.10+ environment that has it.")
++endif()
++
++set_property(SOURCE "${PROJECT_SOURCE_DIR}/src/llama-kv-cache.cpp" TARGET_DIRECTORY llama APPEND PROPERTY COMPILE_DEFINITIONS LLAMA_GLIMMER=1)
++
++get_filename_component(_glimmer_build_dir "${CMAKE_BINARY_DIR}" REALPATH)
++set(GLIMMER_HOME "${_glimmer_build_dir}/glimmer")
++set(GLIMMER_BIN "${GLIMMER_HOME}/bin")
++file(TO_CMAKE_PATH "${Python3_EXECUTABLE}" _glimmer_python)
++
++add_library(gmreader SHARED "${src}/native/bridge.cpp")
++target_compile_features(gmreader PRIVATE cxx_std_17)
++set_target_properties(gmreader PROPERTIES
++    PREFIX ""
++    POSITION_INDEPENDENT_CODE ON
++    RUNTIME_OUTPUT_DIRECTORY "${GLIMMER_BIN}"
++    LIBRARY_OUTPUT_DIRECTORY "${GLIMMER_BIN}")
++foreach(_cfg DEBUG RELEASE RELWITHDEBINFO MINSIZEREL)
++    set_target_properties(gmreader PROPERTIES
++        RUNTIME_OUTPUT_DIRECTORY_${_cfg} "${GLIMMER_BIN}"
++        LIBRARY_OUTPUT_DIRECTORY_${_cfg} "${GLIMMER_BIN}")
++endforeach()
++target_link_libraries(gmreader PRIVATE llama)
++
++foreach(_tgt llama-cli llama-server)
++    target_sources(${_tgt} PRIVATE "${src}/embed.cpp")
++    target_link_libraries(${_tgt} PRIVATE Python3::Python)
++    add_dependencies(${_tgt} gmreader)
++    target_compile_definitions(${_tgt} PRIVATE
++        LLAMA_GLIMMER=1
++        GLIMMER_HOME="${GLIMMER_HOME}"
++        GLIMMER_PYTHON="${_glimmer_python}")
++    if(WIN32)
++        target_link_libraries(${_tgt} PRIVATE shell32)
++    endif()
++endforeach()
++target_compile_definitions(llama-server PRIVATE GLIMMER_SERVER=1)
++
++file(MAKE_DIRECTORY "${GLIMMER_HOME}/gmr")
++foreach(_f entry.py models.json run.py setup_cuda.py)
++    configure_file("${src}/${_f}" "${GLIMMER_HOME}/${_f}" COPYONLY)
++endforeach()
++file(GLOB _glimmer_gmr CONFIGURE_DEPENDS "${src}/gmr/*.py")
++foreach(_f IN LISTS _glimmer_gmr)
++    file(RELATIVE_PATH _rel "${src}" "${_f}")
++    configure_file("${_f}" "${GLIMMER_HOME}/${_rel}" COPYONLY)
++endforeach()
+diff --git a/tools/glimmer/entry.py b/tools/glimmer/entry.py
+new file mode 100644
+--- /dev/null
++++ b/tools/glimmer/entry.py
+@@ -0,0 +1,367 @@
++"""Embedded GlimmerMosaic reader for the patched llama.cpp CLI and HTTP server."""
++from __future__ import annotations
++import argparse, json, os, socket, sys, threading, time, uuid
++from concurrent.futures import ThreadPoolExecutor
++from pathlib import Path
++import run as reader_cli
++from gmr import snapshot
++from gmr.inputs import prepare_document, prepare_question
++from gmr.native import Native
++from gmr.reader import Document, answer
++
++MODEL_NAME = "GlimmerMosaic-GGUF"
++_JSON, _SSE = "application/json", "text/event-stream"
++_STARTED = int(time.time())
++_busy = threading.Lock()
++_state = None
++_ALLOWED = set((
++    "model messages stream stream_options max_tokens max_completion_tokens temperature top_p "
++    "top_k min_p typical_p tfs_z repeat_penalty repeat_last_n presence_penalty frequency_penalty "
++    "seed stop n n_predict n_keep user cache_prompt return_progress timings_per_token mirostat "
++    "mirostat_tau mirostat_eta dry_multiplier dry_base dry_allowed_length dry_penalty_last_n "
++    "xtc_probability xtc_threshold "
++    "chat_template_kwargs backend_sampling samplers "
++    "sse_ping_interval reasoning_format reasoning_effort thinking_budget_tokens "
++    "reasoning_control dynatemp_range dynatemp_exponent typ_p"
++).split())
++
++
++class _Bad(Exception): pass
++class _Busy(Exception): pass
++class _NotFound(Exception): pass
++class _ModelNotFound(Exception): pass
++
++
++def _range(lo, hi):
++    def parse(text):
++        try: value = int(text)
++        except (TypeError, ValueError): raise argparse.ArgumentTypeError(f"invalid integer: {text!r}") from None
++        if not lo <= value <= hi: raise argparse.ArgumentTypeError(f"expected {lo} to {hi}")
++        return value
++    return parse
++
++
++def _parser():
++    p = argparse.ArgumentParser(description=__doc__, allow_abbrev=False,
++                                prog="llama-server --glimmer")
++    p.add_argument("-m", "--model", required=True, type=Path, help="Local GGUF model")
++    src = p.add_mutually_exclusive_group(required=True)
++    src.add_argument("--document", "-f", "--file", type=Path, help="UTF-8 text file")
++    src.add_argument("--load-state", type=Path, help="Trusted .ggs snapshot")
++    p.add_argument("--save-state", type=Path, help="Save state before serving")
++    p.add_argument("--threads", "-t", type=_range(1, 256), default=min(4, os.cpu_count() or 1))
++    p.add_argument("--gpu-layers", "-ngl", type=_range(0, 99), default=0)
++    p.add_argument("--port", type=_range(1, 65535), default=8080)
++    p.add_argument("--date", help="ISO date for document formatting")
++    p.add_argument("--flash", action="store_true", help="Request flash attention")
++    p.add_argument("--no-name-bias", action="store_true")
++    p.add_argument("-n", "--max-new-tokens", type=_range(1, 4096), default=128)
++    return p
++
++
++def _parse_server(argv):
++    a = _parser().parse_args(argv)
++    if "://" in str(a.model) or not a.model.is_file():
++        raise ValueError("Model must be an existing local file")
++    if a.document is not None and not a.document.is_file():
++        raise ValueError("Missing document file")
++    if a.load_state is not None:
++        if not a.load_state.is_file(): raise ValueError("Missing snapshot file")
++        if a.date: raise ValueError("--date is only used with --document")
++    if a.save_state is not None:
++        if a.load_state is not None:
++            raise ValueError("--save-state cannot be used with --load-state")
++        if a.save_state.exists(): raise ValueError("State output already exists")
++        snapshot.check_destination(a.save_state)
++    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
++        if os.name != "nt":
++            probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
++        try: probe.bind(("127.0.0.1", a.port))
++        except OSError:
++            raise ValueError(f"Cannot bind 127.0.0.1:{a.port}. Check --port or stop the other server.") from None
++    return a
++
++
++def _close_model(model):
++    close = getattr(model, "close", None)
++    if close is not None:
++        try: close()
++        except Exception: pass
++
++
++def _int_attr(value):
++    if isinstance(value, bool):
++        raise ValueError("Invalid model shape")
++    try: return int(value)
++    except (TypeError, ValueError): raise ValueError("Invalid model shape") from None
++
++
++def _model_meta(model):
++    shape = getattr(model, "shape", None)
++    if not isinstance(shape, (tuple, list)) or len(shape) < 4:
++        raise ValueError("Model shape is unavailable")
++    vocab, max_positions, _, hidden_size = (_int_attr(v) for v in shape[:4])
++    return {"n_vocab": vocab, "n_ctx": max_positions,
++            "n_ctx_train": max_positions, "n_embd": hidden_size}
++
++
++def _shutdown(state):
++    pool, model = state["pool"], state["model"]
++    try: pool.submit(_close_model, model).result()
++    except Exception: _close_model(model)
++    finally: pool.shutdown(wait=True)
++
++
++def close_document():
++    global _state
++    state, _state = _state, None
++    if state is None: return
++    _busy.acquire()
++    try: _shutdown(state)
++    finally: _busy.release()
++
++
++def open_document(argv):
++    global _state
++    try: a = _parse_server(list(argv))
++    except SystemExit as exc:
++        code = exc.code if isinstance(exc.code, int) else 0
++        return 0 if code == 0 else -1
++    except Exception as exc:
++        print(f"glimmer: {exc}", file=sys.stderr, flush=True)
++        return -1
++    close_document()
++    pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="glimmer")
++
++    def initialize():
++        model = None
++        try:
++            model = Native.open(a.model, a.threads, a.gpu_layers, a.flash)
++            if a.load_state is not None: doc = snapshot.load(model, a.load_state)
++            else:
++                text = a.document.read_text(encoding="utf-8-sig")
++                if not text.strip(): raise ValueError("Empty document")
++                doc = Document(model).ingest(prepare_document(model, text, current_date=a.date),
++                                             progress=reader_cli.progress)
++            if a.save_state is not None: snapshot.save(doc, a.save_state)
++            return model, doc, int(doc.pos), int(doc.state_bytes()), _model_meta(model)
++        except BaseException:
++            if model is not None: _close_model(model)
++            raise
++
++    try: result = pool.submit(initialize).result()
++    except BaseException as exc:
++        pool.shutdown(wait=True)
++        if isinstance(exc, Exception):
++            print(f"glimmer: {exc}", file=sys.stderr, flush=True)
++            return -1
++        raise
++    model, doc, doc_tokens, state_bytes, meta = result
++    _state = {"model": model, "doc": doc, "args": a, "pool": pool, "doc_tokens": doc_tokens,
++              "state_bytes": state_bytes, "meta": meta}
++    return a.port
++
++
++def cli(argv):
++    try:
++        sys.argv[0] = "llama-cli --glimmer"
++        result = reader_cli.main(list(argv))
++        return int(result) if isinstance(result, int) else 0
++    except SystemExit as exc:
++        if exc.code is None: return 0
++        if isinstance(exc.code, int): return exc.code
++        print(exc.code, file=sys.stderr, flush=True)
++        return 1
++    except Exception as exc:
++        print(f"glimmer: {exc}", file=sys.stderr, flush=True)
++        return 1
++
++
++def _json_response(status, payload):
++    return status, _JSON, json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
++
++
++def _error(status, message, code):
++    return _json_response(status, {"error": {"message": message, "code": code}})
++
++
++def _require_state():
++    if _state is None: raise RuntimeError("No open document")
++    return _state
++
++
++def _run(fn):
++    if not _busy.acquire(blocking=False): raise _Busy()
++    try:
++        state = _require_state()
++        return state["pool"].submit(fn, state).result()
++    finally: _busy.release()
++
++
++def _parse_body(body):
++    if not isinstance(body, str): raise _Bad("Invalid request body")
++    try: data = json.loads(body)
++    except (TypeError, ValueError): raise _Bad("Invalid JSON body") from None
++    if not isinstance(data, dict): raise _Bad("JSON body must be an object")
++    return data
++
++
++def _text_parts(content):
++    if not isinstance(content, list): raise _Bad("Invalid message content")
++    for part in content:
++        if not isinstance(part, dict) or part.get("type") != "text" or not isinstance(part.get("text"), str):
++            raise _Bad("Only text content is supported")
++    return [part["text"] for part in content]
++
++
++def _request_limit(data, cap):
++    def limit(value):
++        if value is None: return None
++        if isinstance(value, bool) or not isinstance(value, int):
++            raise _Bad("Token limit must be an integer")
++        if value == -1: return None
++        if not 1 <= value <= 4096:
++            raise _Bad("Token limit must be between 1 and 4096")
++        return value
++    values = {k: limit(data[k]) for k in ("max_tokens", "max_completion_tokens") if k in data}
++    value = values.get("max_completion_tokens")
++    if value is None: value = values.get("max_tokens")
++    return cap if value is None else min(value, cap)
++
++
++def _tokenize(body):
++    data = _parse_body(body)
++    if any(key not in ("content", "model", "add_special", "parse_special") for key in data):
++        raise _Bad("Unsupported request field")
++    if data.get("model") not in (None, MODEL_NAME): raise _ModelNotFound()
++    content = data.get("content")
++    if not isinstance(content, str): raise _Bad("content must be a string")
++    add_special = data.get("add_special", False)
++    parse_special = data.get("parse_special", False)
++    if not isinstance(add_special, bool) or not isinstance(parse_special, bool):
++        raise _Bad("add_special and parse_special must be boolean")
++    if add_special or parse_special:
++        raise _Bad("Special-token flags are unsupported")
++
++    def work(state):
++        try:
++            encoded = state["model"].encode(content, add_special_tokens=False)
++        except ValueError: raise _Bad("Invalid content") from None
++        return [int(token) for token in getattr(encoded, "ids", encoded)]
++    return _json_response(200, {"tokens": _run(work)})
++
++
++def _models():
++    state = _require_state()
++    return {"object": "list",
++            "data": [{"id": MODEL_NAME, "object": "model", "created": _STARTED,
++                      "owned_by": "llamacpp", "aliases": [], "tags": [],
++                      "meta": dict(state["meta"])}],
++            "models": [{"name": MODEL_NAME, "model": MODEL_NAME,
++                        "capabilities": ["completion"]}]}
++
++
++def _props():
++    state = _require_state()
++    n_ctx, args = state["meta"]["n_ctx"], state["args"]
++    return {"model_alias": MODEL_NAME, "model_path": MODEL_NAME, "total_slots": 1, "n_ctx": n_ctx,
++            "default_generation_settings": {
++                "n_ctx": n_ctx, "params": {"temperature": 0, "n_predict": args.max_new_tokens}},
++            "ui": True, "ui_settings": {},
++            "modalities": {"vision": False, "audio": False, "video": False},
++            "chat_template_caps": {}, "chat_template": "",
++            "endpoint_slots": False, "is_sleeping": False,
++            "glimmer": {"document_tokens": state["doc_tokens"], "state_bytes": state["state_bytes"],
++                        "independent_questions": True}}
++
++
++def _chat(body, *, count_only=False):
++    data = _parse_body(body)
++    if "n" in data and (isinstance(data["n"], bool) or data["n"] != 1):
++        raise _Bad("n must be 1")
++    if any(key not in _ALLOWED for key in data): raise _Bad("Unsupported request field")
++    if data.get("model") not in (None, MODEL_NAME): raise _ModelNotFound()
++    messages = data.get("messages")
++    if not isinstance(messages, list) or not messages:
++        raise _Bad("messages must be a non-empty list")
++    for message in messages:
++        if not isinstance(message, dict): raise _Bad("Invalid message")
++        content = message.get("content")
++        if not isinstance(content, str): _text_parts(content)
++    last = messages[-1]
++    if last.get("role") != "user": raise _Bad("The last message must have role user")
++    content = last.get("content")
++    question = content if isinstance(content, str) else "".join(_text_parts(content))
++    if not question.strip(): raise _Bad("Question text must not be empty")
++    stream = data.get("stream", False)
++    if not isinstance(stream, bool): raise _Bad("stream must be true or false")
++    limit = _request_limit(data, _require_state()["args"].max_new_tokens)
++
++    def work(state):
++        try:
++            query = prepare_question(state["model"], question)
++            n_input = len(query)
++            if count_only: return n_input
++            result = answer(state["doc"], query, limit, name_bias=not state["args"].no_name_bias)
++        except ValueError: raise _Bad("Invalid question or context length") from None
++        return n_input, result
++
++    if count_only:
++        return _json_response(200, {"input_tokens": _run(work)})
++    n_input, result = _run(work)
++    finish = "stop" if result.stopped else "length"
++    completion = len(result.tokens)
++    usage = {"prompt_tokens": n_input, "completion_tokens": completion,
++             "total_tokens": n_input + completion}
++    glimmer = {"document_tokens": result.document_tokens, "state_bytes": result.state_bytes,
++               "reread_tokens": result.reread_tokens, "selection": result.selection,
++               "first_logits_sha256": result.first_logits_sha256}
++    ident, created = "chatcmpl-" + uuid.uuid4().hex, int(time.time())
++    if not stream:
++        return _json_response(200, {
++            "id": ident, "object": "chat.completion", "created": created, "model": MODEL_NAME,
++            "choices": [{"index": 0, "message": {"role": "assistant", "content": result.text},
++                         "finish_reason": finish}],
++            "usage": usage, "glimmer": glimmer})
++    base = {"id": ident, "object": "chat.completion.chunk", "created": created, "model": MODEL_NAME}
++    chunks = [
++        {**base, "choices": [{"index": 0, "delta": {"role": "assistant", "content": ""},
++                              "finish_reason": None}]},
++        {**base, "choices": [{"index": 0, "delta": {"content": result.text},
++                              "finish_reason": None}]},
++        {**base, "choices": [{"index": 0, "delta": {}, "finish_reason": finish}],
++         "usage": usage, "glimmer": glimmer}]
++    text = "".join(f"data: {json.dumps(c, ensure_ascii=False, separators=(',', ':'))}\n\n"
++                   for c in chunks) + "data: [DONE]\n\n"
++    return 200, _SSE, text
++
++
++def request(route, body):
++    try:
++        if not isinstance(route, str): raise _Bad("Invalid route")
++        path = route.split("?", 1)[0]
++        if not path.startswith("/"): path = "/" + path
++        path = path.rstrip("/") or "/"
++        if path in ("/health", "/v1/health"):
++            return _json_response(200, {"status": "ok"})
++        if path in ("/models", "/v1/models"):
++            return _json_response(200, _models())
++        if path == "/props":
++            return _json_response(200, _props())
++        if path == "/tokenize":
++            return _tokenize(body)
++        if path in ("/v1/chat/completions/input_tokens", "/chat/completions/input_tokens"):
++            return _chat(body, count_only=True)
++        if path in ("/v1/chat/completions", "/chat/completions"):
++            return _chat(body)
++        raise _NotFound()
++    except _NotFound:
++        return _error(404, "Not found", "not_found")
++    except _ModelNotFound:
++        return _error(404, "Model not found", "model_not_found")
++    except _Busy:
++        return _error(429, "Server is busy", "busy")
++    except _Bad as exc:
++        return _error(400, str(exc), "invalid_request")
++    except Exception:
++        return _error(500, "Internal error", "internal_error")
+diff --git a/tools/glimmer/embed.cpp b/tools/glimmer/embed.cpp
+new file mode 100644
+--- /dev/null
++++ b/tools/glimmer/embed.cpp
+@@ -0,0 +1,259 @@
++#include <Python.h>
++
++#include <chrono>
++#include <csignal>
++#include <cstdio>
++#include <cstring>
++#include <exception>
++#include <initializer_list>
++#include <memory>
++#include <stdexcept>
++#include <string>
++#include <thread>
++
++#ifdef _WIN32
++#define WIN32_LEAN_AND_MEAN
++#include <windows.h>
++#include <shellapi.h>
++#endif
++
++#ifdef GLIMMER_SERVER
++#include "common.h"
++#include "server-http.h"
++#endif
++
++int glimmer_main(int argc, char **argv);
++
++namespace {
++
++volatile std::sig_atomic_t g_stop = 0;
++void on_signal(int) { g_stop = 1; }
++
++struct PyRef {
++    PyObject *p;
++    explicit PyRef(PyObject *obj = nullptr) : p(obj) {}
++    ~PyRef() { Py_XDECREF(p); }
++    PyRef(const PyRef &) = delete;
++    PyRef &operator=(const PyRef &) = delete;
++    PyObject *get() const { return p; }
++    PyObject *release() { PyObject *t = p; p = nullptr; return t; }
++};
++
++struct GilState {
++    PyGILState_STATE state;
++    GilState() : state(PyGILState_Ensure()) {}
++    ~GilState() { PyGILState_Release(state); }
++    GilState(const GilState &) = delete;
++    GilState &operator=(const GilState &) = delete;
++};
++
++bool init_python() {
++    PyPreConfig pre;
++    PyPreConfig_InitIsolatedConfig(&pre);
++    pre.utf8_mode = 1;
++    PyStatus status = Py_PreInitialize(&pre);
++    if (PyStatus_Exception(status)) {
++        std::fprintf(stderr, "glimmer: Python pre-init failed: %s\n",
++                     status.err_msg ? status.err_msg : (status.func ? status.func : "unknown"));
++        return false;
++    }
++    PyConfig config;
++    PyConfig_InitIsolatedConfig(&config); // CWD and user site are not on sys.path
++    status = PyConfig_SetBytesString(&config, &config.executable, GLIMMER_PYTHON);
++    if (!PyStatus_Exception(status))
++        status = PyConfig_SetBytesString(&config, &config.program_name, GLIMMER_PYTHON);
++    config.parse_argv = 0;
++    config.write_bytecode = 0;
++    if (!PyStatus_Exception(status))
++        status = PyConfig_SetString(&config, &config.stdio_encoding, L"utf-8");
++    if (!PyStatus_Exception(status))
++        status = PyConfig_SetString(&config, &config.filesystem_encoding, L"utf-8");
++    if (!PyStatus_Exception(status))
++        status = PyConfig_SetString(&config, &config.stdio_errors, L"backslashreplace");
++    if (!PyStatus_Exception(status)) status = Py_InitializeFromConfig(&config);
++    PyConfig_Clear(&config);
++    if (PyStatus_Exception(status)) {
++        std::fprintf(stderr, "glimmer: Python init failed: %s\n",
++                     status.err_msg ? status.err_msg : (status.func ? status.func : "unknown"));
++        return false;
++    }
++    return true;
++}
++
++bool prepend_home() {
++    PyObject *path = PySys_GetObject("path");
++    if (!path || !PyList_Check(path)) { std::fprintf(stderr, "glimmer: sys.path unavailable\n"); return false; }
++    PyRef home(PyUnicode_DecodeFSDefault(GLIMMER_HOME));
++    if (!home.get() || PyList_Insert(path, 0, home.get()) != 0) { PyErr_Print(); return false; }
++    return true;
++}
++
++PyObject *make_args(int argc, char **argv) {
++    PyRef list(PyList_New(0));
++    if (!list.get()) return nullptr;
++#ifdef _WIN32
++    int wargc = 0;
++    LPWSTR *wargv = CommandLineToArgvW(GetCommandLineW(), &wargc); // Unicode-safe arguments
++    if (wargv) {
++        bool ok = true;
++        for (int i = 2; ok && i < wargc; ++i) {
++            PyObject *s = PyUnicode_FromWideChar(wargv[i], -1);
++            ok = s && PyList_Append(list.get(), s) == 0;
++            Py_XDECREF(s);
++        }
++        LocalFree(wargv);
++        return ok ? list.release() : nullptr;
++    }
++#endif
++    for (int i = 2; i < argc; ++i) {
++        PyObject *s = PyUnicode_DecodeUTF8(argv[i], static_cast<Py_ssize_t>(std::strlen(argv[i])), "strict");
++        bool ok = s && PyList_Append(list.get(), s) == 0;
++        Py_XDECREF(s);
++        if (!ok) return nullptr;
++    }
++    return list.release();
++}
++
++bool call_entry_int(PyObject *entry, const char *name, PyObject *args, long *out) {
++    PyObject *raw = PyObject_CallMethod(entry, name, "O", args);
++    if (!raw) { PyErr_Print(); return false; }
++    PyRef result(raw);
++    if (!PyLong_Check(raw)) { std::fprintf(stderr, "glimmer: entry.%s did not return int\n", name); return false; }
++    long value = PyLong_AsLong(raw);
++    if (value == -1 && PyErr_Occurred()) { PyErr_Print(); return false; }
++    *out = value;
++    return true;
++}
++
++void call_close_document(PyObject *entry) {
++    PyObject *raw = PyObject_CallMethod(entry, "close_document", nullptr);
++    if (!raw) { PyErr_Print(); return; }
++    Py_DECREF(raw);
++}
++
++#ifdef GLIMMER_SERVER
++
++struct GilRelease {
++    PyThreadState *state;
++    GilRelease() : state(PyEval_SaveThread()) {}
++    ~GilRelease() { PyEval_RestoreThread(state); }
++    GilRelease(const GilRelease &) = delete;
++    GilRelease &operator=(const GilRelease &) = delete;
++};
++
++std::unique_ptr<server_http_res> error_response(int status, const char *message) {
++    auto res = std::make_unique<server_http_res>();
++    res->status = status;
++    res->content_type = "application/json";
++    res->data = std::string("{\"error\":\"") + message + "\"}";
++    return res;
++}
++
++server_http_context::handler_t make_handler(PyObject *entry, const std::string &route) {
++    return [entry, route](const server_http_req &req) -> std::unique_ptr<server_http_res> {
++        static constexpr std::size_t kMaxBody = 1024 * 1024;
++        try {
++            if (req.body.size() > kMaxBody) return error_response(413, "request body too large");
++            GilState gil;
++            PyRef route_obj(PyUnicode_DecodeUTF8(route.data(), static_cast<Py_ssize_t>(route.size()), "strict"));
++            PyRef body(PyUnicode_DecodeUTF8(req.body.data(), static_cast<Py_ssize_t>(req.body.size()), "strict"));
++            if (!route_obj.get() || !body.get()) { PyErr_Clear(); return error_response(400, "invalid UTF-8 request"); }
++            PyObject *raw = PyObject_CallMethod(entry, "request", "OO", route_obj.get(), body.get());
++            if (!raw) { PyErr_Clear(); return error_response(500, "request failed"); }
++            PyRef result(raw);
++            if (!PyTuple_Check(raw) || PyTuple_GET_SIZE(raw) != 3) {
++                PyErr_Clear(); return error_response(500, "invalid handler result");
++            }
++            PyObject *status_obj = PyTuple_GET_ITEM(raw, 0);
++            PyObject *ct_obj = PyTuple_GET_ITEM(raw, 1);
++            PyObject *data_obj = PyTuple_GET_ITEM(raw, 2);
++            if (!PyLong_Check(status_obj) || !PyUnicode_Check(ct_obj) || !PyUnicode_Check(data_obj))
++                return error_response(500, "invalid handler result");
++            long status = PyLong_AsLong(status_obj);
++            Py_ssize_t ct_len = 0, data_len = 0;
++            const char *ct = (status >= 100 && status <= 599) ? PyUnicode_AsUTF8AndSize(ct_obj, &ct_len) : nullptr;
++            const char *data = ct ? PyUnicode_AsUTF8AndSize(data_obj, &data_len) : nullptr;
++            if (!ct || !data) { PyErr_Clear(); return error_response(500, "invalid handler result"); }
++            auto res = std::make_unique<server_http_res>();
++            res->status = static_cast<int>(status);
++            res->content_type.assign(ct, static_cast<std::size_t>(ct_len));
++            res->data.assign(data, static_cast<std::size_t>(data_len));
++            return res;
++        } catch (...) {
++            return error_response(500, "internal error"); // never let handler exceptions escape
++        }
++    };
++}
++
++int run_server(PyObject *entry, int port) {
++    int rc = 1;
++    try {
++        common_params params;
++        params.hostnames = {"127.0.0.1"};
++        params.cors_origins = "localhost";
++        params.cors_credentials = false;
++        params.port = port;
++        params.n_parallel = 1; params.n_threads_http = 3; params.ui = true;
++        server_http_context http;
++        if (!http.init(params)) { throw std::runtime_error("HTTP initialization failed"); }
++        for (const char *p : {"/health", "/v1/health", "/props", "/models", "/v1/models"})
++            http.get(p, make_handler(entry, p));
++        for (const char *p : {"/v1/chat/completions", "/chat/completions", "/tokenize",
++                              "/v1/chat/completions/input_tokens"})
++            http.post(p, make_handler(entry, p));
++        http.is_ready = true;
++        if (!http.start()) {
++            std::fprintf(stderr, "glimmer: failed to start HTTP server on 127.0.0.1:%d\n", port);
++        } else {
++            std::fprintf(stderr, "GlimmerMosaic at http://127.0.0.1:%d/ | Each question reads the same document. Only the latest question is used.\n", port);
++            std::fflush(stderr);
++            { // Main thread waits with the GIL released while server threads run Python.
++                GilRelease released;
++                while (!g_stop) std::this_thread::sleep_for(std::chrono::milliseconds(100));
++                http.stop();
++                http.join();
++            }
++            rc = 0;
++        }
++    } catch (const std::exception &e) { std::fprintf(stderr, "glimmer: server failure: %s\n", e.what());
++    } catch (...) { std::fprintf(stderr, "glimmer: server failure\n"); }
++    call_close_document(entry); // GIL was restored before this call
++    return rc;
++}
++#endif
++
++} // namespace
++
++int glimmer_main(int argc, char **argv) {
++    if (!init_python()) return 1;
++    PyObject *entry = nullptr;
++    PyObject *args = nullptr;
++    auto finish = [&](int code) {
++        Py_XDECREF(args); Py_XDECREF(entry); Py_FinalizeEx();
++        return code;
++    };
++    if (!prepend_home()) return finish(1);
++    entry = PyImport_ImportModule("entry");
++    if (!entry) { PyErr_Print(); return finish(1); }
++    args = make_args(argc, argv);
++    if (!args) { PyErr_Print(); return finish(1); }
++#ifndef GLIMMER_SERVER
++    long code = 1; // cli() returns the process exit code directly
++    if (call_entry_int(entry, "cli", args, &code)) return finish(static_cast<int>(code));
++    return finish(1);
++#else
++    long port = -1; // open_document() returns 0 for help or a TCP port 1..65535
++    if (!call_entry_int(entry, "open_document", args, &port)) return finish(1);
++    if (port == 0) return finish(0);
++    if (port == -1) return finish(1);
++    if (port < 1 || port > 65535) {
++        std::fprintf(stderr, "glimmer: open_document must return 0 (help) or port 1..65535\n");
++        call_close_document(entry);
++        return finish(1);
++    }
++    std::signal(SIGINT, on_signal);
++    std::signal(SIGTERM, on_signal);
++    int rc = run_server(entry, static_cast<int>(port));
++    return finish(rc);
++#endif
++}
+diff --git a/tools/glimmer/native/bridge.cpp b/tools/glimmer/native/bridge.cpp
+new file mode 100644
+--- /dev/null
++++ b/tools/glimmer/native/bridge.cpp
+@@ -0,0 +1,221 @@
++// Thin C interface to a pinned llama.cpp build. One synchronous stream per handle.
++#include "llama.h"
++#include "mask.hpp"
++#include <algorithm>
++#include <array>
++#include <climits>
++#include <cstdio>
++#include <cstring>
++#include <limits>
++#include <memory>
++#include <mutex>
++#include <stdexcept>
++#include <string>
++
++#ifdef _WIN32
++#define API extern "C" __declspec(dllexport)
++#else
++#define API extern "C" __attribute__((visibility("default")))
++#endif
++
++namespace {
++constexpr int tile = 128;
++thread_local std::string error_text;
++void require(bool ok, const char * msg) {
++    if (!ok) throw std::runtime_error(msg);
++}
++template<class F>
++int guarded(F f) noexcept {
++    try {
++        error_text.clear();
++        f();
++        return 0;
++    } catch (const std::exception & e) {
++        error_text = e.what();
++    } catch (...) {
++        error_text = "Unknown backend error";
++    }
++    return -1;
++}
++
++void log_msg(enum ggml_log_level level, const char * msg, void *) {
++    if (level == GGML_LOG_LEVEL_ERROR || level == GGML_LOG_LEVEL_WARN) {
++        std::fputs(msg, stderr);
++    }
++}
++struct Reader {
++    llama_model * model = nullptr;
++    llama_context * ctx = nullptr;
++    const llama_vocab * vocab = nullptr;
++    int vocab_size = 0, threads = 1, pos = 0;
++    bool bounded = true;
++    ~Reader() {
++        if (ctx) llama_free(ctx);
++        if (model) llama_model_free(model);
++    }
++    void check(const int32_t * ids, int n) const {
++        require(ids && n > 0, "Empty token batch");
++        for (int i = 0; i < n; ++i) {
++            require(ids[i] >= 0 && ids[i] < vocab_size, "Invalid token id");
++        }
++    }
++};
++struct MaskScope {
++    explicit MaskScope(gm::window w) { gm::current = w; }
++    ~MaskScope() { gm::current = {}; }
++};
++}
++
++API int gm_version() { return 1373101; }
++API const char * gm_error() { return error_text.c_str(); }
++
++API int gm_open(const char * filename, int gpu_layers, int threads, Reader ** out, int32_t * shape) {
++    return guarded([&] {
++        require(filename && out && shape && threads > 0 && gpu_layers >= 0, "Bad load parameters");
++        static std::once_flag once;
++        std::call_once(once, [] {
++            llama_log_set(log_msg, nullptr);
++            llama_backend_init();
++        });
++        if (gpu_layers) require(llama_supports_gpu_offload(), "Rebuild with GGML_CUDA=ON or choose zero GPU layers");
++        auto r = std::make_unique<Reader>();
++        auto mp = llama_model_default_params();
++        mp.n_gpu_layers = gpu_layers;
++        mp.load_mode = LLAMA_LOAD_MODE_MMAP;
++        mp.use_extra_bufts = false;
++        mp.check_tensors = false; // The caller verifies each complete file against the release manifest.
++        r->model = llama_model_load_from_file(filename, mp);
++        require(r->model, "Could not load the GGUF model");
++        char arch[64] = {};
++        require(llama_model_meta_val_str(r->model, "general.architecture", arch, sizeof arch) > 0 &&
++                std::strcmp(arch, "muse-glimmer") == 0, "Expected a Muse Glimmer text model");
++        r->threads = threads;
++        r->vocab = llama_model_get_vocab(r->model);
++        r->vocab_size = llama_vocab_n_tokens(r->vocab);
++        const int32_t values[] = {
++            r->vocab_size, llama_model_n_ctx_train(r->model), llama_model_n_layer(r->model),
++            llama_model_n_embd(r->model), llama_model_n_head(r->model), llama_model_n_head_kv(r->model),
++            llama_model_n_swa(r->model), llama_model_n_layer_swa(r->model)
++        };
++        std::copy_n(values, 8, shape);
++        *out = r.release();
++    });
++}
++
++API void gm_close(Reader * r) { delete r; }
++
++API int gm_begin(Reader * r, int capacity, int bounded, int flash) {
++    return guarded([&] {
++        require(r && capacity >= 128 && (flash == 0 || flash == 1), "Invalid context settings");
++        if (bounded) require(capacity == 5376, "Unexpected window size");
++        if (r->ctx) { llama_free(r->ctx); r->ctx = nullptr; }
++        auto cp = llama_context_default_params();
++        cp.n_ctx = capacity;
++        cp.n_batch = tile;
++        cp.n_ubatch = tile;
++        cp.n_seq_max = 1;
++        cp.n_threads = cp.n_threads_batch = r->threads;
++        cp.swa_full = false;
++        cp.flash_attn_type = flash ? LLAMA_FLASH_ATTN_TYPE_ENABLED : LLAMA_FLASH_ATTN_TYPE_DISABLED;
++        cp.type_k = cp.type_v = GGML_TYPE_F16;
++        cp.no_perf = true;
++        r->ctx = llama_init_from_model(r->model, cp);
++        require(r->ctx, "Could not allocate a llama.cpp context");
++        require(llama_n_ctx(r->ctx) >= unsigned(capacity) && llama_n_ubatch(r->ctx) >= tile,
++                "llama.cpp returned too small a context");
++        r->pos = 0;
++        r->bounded = bounded != 0;
++    });
++}
++
++API int gm_eval(Reader * r, const int32_t * ids, int n, int start, int scope, int document,
++                int all, float * logits, size_t length, int64_t * counts) {
++    return guarded([&] {
++        require(r && r->ctx && n > 0 && n <= tile && logits && counts && r->pos == start, "Invalid batch or position");
++        require(scope >= 0 && scope <= 2 && document >= 0 && document <= start, "Invalid attention scope");
++        require(start >= 0 && start <= llama_model_n_ctx_train(r->model) - n, "Model position limit");
++        require(!r->bounded || start >= 4096 || start + n <= 4096, "Split the batch at the prefix boundary");
++        require(r->bounded || (!scope && unsigned(start+n) <= llama_n_ctx(r->ctx)), "Standard context exhausted");
++        require(length == size_t(all ? n : 1) * r->vocab_size, "Incorrect score buffer");
++        r->check(ids, n);
++        std::unique_ptr<llama_batch_ext, decltype(&llama_batch_ext_free)> batch(
++            llama_batch_ext_init(r->ctx), llama_batch_ext_free);
++        require(batch != nullptr, "Cannot allocate a batch");
++        for (int i = 0; i < n; ++i) {
++            const llama_pos p = start + i;
++            int idx = llama_batch_ext_add_token(batch.get(), 0, ids[i]);
++            require(idx == i && llama_batch_ext_set_pos(batch.get(), idx, &p) &&
++                    llama_batch_ext_set_output_logits(batch.get(), idx, all || i == n - 1),
++                    "Failed to configure the input tokens");
++        }
++        MaskScope mask({r->bounded && start >= 4096, start, scope, document, 0, 0});
++        const int result = llama_process(r->ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get());
++        require(result == 0, "llama_process failed while reading a block");
++        llama_synchronize(r->ctx);
++        counts[0] = gm::current.checked;
++        counts[1] = gm::current.hidden;
++        require(!gm::current.active || counts[0] > 0, "The global attention hook did not run");
++        const float * src = llama_get_logits(r->ctx);
++        require(src != nullptr, "Missing model scores");
++        std::memcpy(logits, src, sizeof(float) * length);
++        auto mem = llama_get_memory(r->ctx);
++        if (r->bounded && start+n > 5112) {
++            require(llama_memory_seq_rm(mem, 0, 1016, start+n-4096), "Could not release old positions");
++        }
++        require(llama_memory_seq_pos_max(mem, 0) == start+n-1, "Backend position disagrees");
++        r->pos = start+n;
++    });
++}
++
++API int gm_size(Reader * r, size_t * bytes) {
++    return guarded([&] {
++        require(r && r->ctx && r->pos > 0 && bytes, "Nothing to save");
++        *bytes = llama_state_seq_get_size(r->ctx, 0);
++        require(*bytes > 0, "Cannot measure the state");
++    });
++}
++API int gm_save(Reader * r, uint8_t * dest, size_t n) {
++    return guarded([&] {
++        require(r && r->ctx && dest && n > 0 && r->bounded, "Invalid save request");
++        require(llama_state_seq_get_data(r->ctx, dest, n, 0) == n, "Incomplete state save");
++    });
++}
++API int gm_restore(Reader * r, const uint8_t * data, size_t n, int pos) {
++    return guarded([&] {
++        require(r && r->ctx && data && n > 0 && r->bounded && pos > 0, "Invalid restore request");
++        auto mem = llama_get_memory(r->ctx);
++        llama_memory_clear(mem, true);
++        r->pos = 0;
++        require(llama_state_seq_set_data(r->ctx, data, n, 0) == n, "State import failed");
++        require(llama_memory_seq_pos_max(mem, 0) == pos-1, "Wrong restored position");
++        r->pos = pos;
++    });
++}
++API int gm_encode(Reader * r, const char * bytes, int n, int32_t * ids, int cap, int * count) {
++    return guarded([&] {
++        require(r && bytes && n >= 0 && ids && count && cap > 0, "Invalid tokenizer request");
++        *count = llama_tokenize(r->vocab, bytes, n, ids, cap, false, true);
++        require(*count != INT_MIN, "Token count overflow");
++    });
++}
++API int gm_decode(Reader * r, const int32_t * ids, int n, char * text, int cap, int skip, int * count) {
++    return guarded([&] {
++        require(r && ids && text && count && cap > 0, "Invalid text request");
++        r->check(ids, n);
++        *count = llama_detokenize(r->vocab, ids, n, text, cap, skip != 0, skip == 0);
++        require(*count != INT_MIN, "Text length overflow");
++    });
++}
++
++// Exercise exactly the predicate used by the C++ attention hook.
++API int gm_mask(int start, int n, int scope, int document, const int32_t * keys, int cols, uint8_t * dst) {
++    return guarded([&] {
++        require(start >= 4096 && n > 0 && n <= tile && document <= start && keys && dst && cols > 0, "Invalid mask");
++        gm::window w{true,start,scope,document};
++        for (int i = 0; i < n; ++i) {
++            for (int j = 0; j < cols; ++j) {
++                dst[i*cols+j] = keys[j] < 0 || keys[j] > start+i || gm::drop(w, keys[j], start+i);
++            }
++        }
++    });
++}
+diff --git a/tools/glimmer/native/mask.hpp b/tools/glimmer/native/mask.hpp
+new file mode 100644
+--- /dev/null
++++ b/tools/glimmer/native/mask.hpp
+@@ -0,0 +1,30 @@
++#pragma once
++#include <cstdint>
++
++namespace gm {
++// Set for one synchronous llama_decode call. Positions are never renumbered.
++struct window {
++    bool active = false;
++    int32_t start = 0;
++    int32_t mode = 0; // 0 normal, 1 mask old pins, 2 also isolate recent text
++    int32_t document = 0;
++    int64_t checked = 0;
++    int64_t hidden = 0;
++};
++inline thread_local window current;
++
++inline bool drop(const window & s, int32_t key, int32_t query) {
++    if (!s.active || query < 4096) return false;
++    const int32_t first = s.start - 4096;
++    if (key < first) return key >= 1016 || (s.mode != 0 && key >= 184);
++    if (s.mode == 2 && key < s.document && key < s.start) return true;
++    return key >= 1016 && key <= query - 4096;
++}
++
++inline bool hide(int32_t key, int32_t query) {
++    ++current.checked;
++    const bool result = drop(current, key, query);
++    current.hidden += result;
++    return result;
++}
++} // namespace gm
+diff --git a/tools/glimmer/models.json b/tools/glimmer/models.json
+new file mode 100644
+--- /dev/null
++++ b/tools/glimmer/models.json
+@@ -0,0 +1,82 @@
++{
++  "GlimmerMosaic-1.5-30B-BF16-00001-of-00015.gguf": [
++    2702743136,
++    "a15e260bb53f7d6b17728b37587b8a39a884c532dfd97ba56da52834eb169e7f"
++  ],
++  "GlimmerMosaic-1.5-30B-BF16-00002-of-00015.gguf": [
++    3923447904,
++    "41d4b629380e0d2c91f23d350cc3e635e42e9185c1c06b6bdefdf4e225ed2075"
++  ],
++  "GlimmerMosaic-1.5-30B-BF16-00003-of-00015.gguf": [
++    3871802752,
++    "edbe06876fd71c7ddc035aa0d61a5bff19d597812c016ffe4584c2818eac65f7"
++  ],
++  "GlimmerMosaic-1.5-30B-BF16-00004-of-00015.gguf": [
++    3871776096,
++    "76a2955e9ee9c976fdc53520a5b189da3f77242884d3de020131aff8c20c84e9"
++  ],
++  "GlimmerMosaic-1.5-30B-BF16-00005-of-00015.gguf": [
++    3871776128,
++    "460fc17f288d372d773db5513f328d0e36ab1e571c12a808577cce02359cac5c"
++  ],
++  "GlimmerMosaic-1.5-30B-BF16-00006-of-00015.gguf": [
++    3871776160,
++    "24bd235567d15d6aab7d7bdeb379b54421516fb143c90efde573fcbdb6a967d9"
++  ],
++  "GlimmerMosaic-1.5-30B-BF16-00007-of-00015.gguf": [
++    3871776160,
++    "19eeae244d15400c7c3a755491be525d9dc8897cfd1272e0a44593a390a261f7"
++  ],
++  "GlimmerMosaic-1.5-30B-BF16-00008-of-00015.gguf": [
++    3871776160,
++    "28e153686ac79c39cac09b37850c40968f3a857b91b2e6fb8c6cdc187e0007fe"
++  ],
++  "GlimmerMosaic-1.5-30B-BF16-00009-of-00015.gguf": [
++    3871776160,
++    "f291c4ecd9b3a5d303965ebcfc07ae50910194d7cba9a56b2f04d0dd7edfd6be"
++  ],
++  "GlimmerMosaic-1.5-30B-BF16-00010-of-00015.gguf": [
++    3871776160,
++    "ac02f8fe60699d3399a7db4f91cbcc9214a8e6380c6f1a3f0281d34e59efe486"
++  ],
++  "GlimmerMosaic-1.5-30B-BF16-00011-of-00015.gguf": [
++    3871776160,
++    "536e0cd48e53994672be09e9942d735f949747d6e201bb10aee91fed338ccafd"
++  ],
++  "GlimmerMosaic-1.5-30B-BF16-00012-of-00015.gguf": [
++    3871776160,
++    "2c663805853b707013478fa8e1deb964161eb52e35eac09dffbc961e5e896db5"
++  ],
++  "GlimmerMosaic-1.5-30B-BF16-00013-of-00015.gguf": [
++    3871776160,
++    "85be9a82be5c5672907ef8347313d33ccfb8ec6a42929f28fd73fd9046faf63e"
++  ],
++  "GlimmerMosaic-1.5-30B-BF16-00014-of-00015.gguf": [
++    3871776160,
++    "c1f334107c1c6b88ae1cb5751d2ec5e6200319b6de224f68e91714e5e6506662"
++  ],
++  "GlimmerMosaic-1.5-30B-BF16-00015-of-00015.gguf": [
++    2637991392,
++    "dc4ad56a1ed5739b10978663b116b2f3ade90502bc4117263b051548d2a1243a"
++  ],
++  "GlimmerMosaic-1.5-30B-Q3_K_M.gguf": [
++    13680541664,
++    "70d6e12c29ba2510a4c6a75d33519a37b232788e1a7c8a10410635677b0db229"
++  ],
++  "GlimmerMosaic-1.5-30B-Q4_K_M.gguf": [
++    16935315680,
++    "b0f30e78cd9ed75f762d778d34545796c317518d6a12fc0c6e927160b76eb372"
++  ],
++  "GlimmerMosaic-1.5-30B-Q5_K_M.gguf": [
++    19811399904,
++    "94e491eb4c5234c8bd2086ddc1c21f3461c332f71735a50c97858f56e6149307"
++  ],
++  "GlimmerMosaic-1.5-30B-Q6_K.gguf": [
++    22867239392,
++    "60b865dcbdef101c117cb57b3cc29135fe2a5be351b9f61dd6903d74a1b8eb11"
++  ],
++  "GlimmerMosaic-1.5-30B-Q8_0.gguf": [
++    29612982240,
++    "5a955e7df451111b53983ab46de7fb92be0681a2a65c92592833d97010a0b895"
++  ]
++}
+diff --git a/tools/glimmer/run.py b/tools/glimmer/run.py
+new file mode 100644
+--- /dev/null
++++ b/tools/glimmer/run.py
+@@ -0,0 +1,242 @@
++"""Read UTF-8 text with a quantized GlimmerMosaic model, save it and ask independent questions."""
++
++from __future__ import annotations
++import argparse
++import hashlib
++import json
++import os
++from pathlib import Path
++import sys
++import time
++
++import numpy as np
++from gmr import snapshot
++from gmr.inputs import example, prepare_document, prepare_question
++from gmr.native import Native
++from gmr.policy import POLICIES
++from gmr.reader import Document, answer, standard
++
++
++def parse(argv=None):
++    p = argparse.ArgumentParser(description=__doc__)
++    p.add_argument("-m", "--model", type=Path, help="GlimmerMosaic GGUF model (for BF16, part 1)")
++    source = p.add_mutually_exclusive_group(required=True)
++    source.add_argument("--document",
++        "-f",
++        "--file",
++        type=Path, help="UTF-8 text file")
++    source.add_argument(
++        "--load-state", type=Path, help="Trusted .ggs snapshot, same model and attention settings"
++    )
++    source.add_argument(
++        "--case",
++        type=int,
++        action="append",
++        help="Public example ID. Repeat to reuse the loaded model.",
++    )
++    p.add_argument(
++        "--examples", type=Path, help="Offline folder with documents.csv and model-inputs.zip"
++    )
++    p.add_argument(
++        "--inspect", action="store_true", help="Verify example inputs only. No weights required."
++    )
++    p.add_argument("--date", help="ISO date to use when formatting a document (defaults to today)")
++    p.add_argument(
++        "--save-state", type=Path, help="Save before asking. The output must not already exist."
++    )
++    p.add_argument(
++        "-q",
++        "--question",
++        "-p",
++        "--prompt",
++        action="append",
++        help="Independent question. Repeat or use --interactive.",
++    )
++    p.add_argument(
++        "-i",
++        "--interactive",
++        action="store_true",
++        help="Keep the model loaded for independent questions. Enter /quit to finish.",
++    )
++    p.add_argument(
++        "--mode",
++        choices=(*POLICIES, "standard"),
++        action="append",
++        help="Default: focused. Repeat to compare settings on the same GGUF.",
++    )
++    p.add_argument(
++        "--no-name-bias",
++        action="store_true",
++        help="Disable the optional +6 name preference for English linked-list questions",
++    )
++    p.add_argument(
++        "-n", "--max-new-tokens", type=int, help="Default 50 for examples or 128 for other inputs"
++    )
++    p.add_argument(
++        "--gpu-layers",
++        "-ngl",
++        type=int,
++        default=0,
++        help="GPU layers, default 0 (CPU). Use 99 for full offload.",
++    )
++    p.add_argument("--threads", "-t", type=int, default=min(os.cpu_count() or 2, 4))
++    p.add_argument(
++        "--flash",
++        action="store_true",
++        help="Request flash attention. Use the same setting when restoring.",
++    )
++    p.add_argument(
++        "--show-excerpts", action="store_true", help="Print potentially sensitive source excerpts"
++    )
++    p.add_argument(
++        "--json", action="store_true", help="One machine-readable output line per answer"
++    )
++    a = p.parse_args(argv)
++    a.mode = list(dict.fromkeys(a.mode or ["focused"]))
++    if a.max_new_tokens is None:
++        a.max_new_tokens = 50 if a.case else 128
++    if not 1 <= a.max_new_tokens <= 4096:
++        p.error("Choose 1 to 4096 output tokens")
++    if a.inspect and (not a.case or a.save_state):
++        p.error("Use --inspect only for --case without --save-state")
++    if not a.inspect and not a.model:
++        p.error("Specify a GGUF file with --model")
++    if a.examples and not a.case:
++        p.error("--examples requires --case")
++    if a.date and not a.document:
++        p.error("--date is only used with --document")
++    if a.case and (a.question or a.interactive):
++        p.error("Examples already include their question")
++    if a.case and len(set(a.case)) != len(a.case):
++        p.error("Do not repeat an example ID")
++    if a.case and len(a.case) > 1 and a.save_state:
++        p.error("Save only one example at a time")
++    if a.load_state and (a.save_state or "standard" in a.mode):
++        p.error("Restored documents support only bounded modes and cannot be overwritten")
++    if a.save_state and a.mode == ["standard"]:
++        p.error("Select at least one bounded mode to save a document")
++    if not (a.question or a.case or a.interactive or a.save_state):
++        p.error("Add --question, --interactive or --save-state")
++    if a.load_state and not a.load_state.is_file():
++        p.error("Missing snapshot")
++    if a.document and not a.document.is_file():
++        p.error("Missing document")
++    if a.save_state:
++        snapshot.check_destination(a.save_state)
++    return a
++
++
++def report(model, r, case, num, elapsed, a):
++    data = dict(
++        case_id=case,
++        question_number=num,
++        model=model.label,
++        mode=r.policy,
++        text=r.text,
++        tokens=r.tokens,
++        stopped=r.stopped,
++        document_tokens=r.document_tokens,
++        state_bytes=r.state_bytes,
++        selection=r.selection,
++        reread_tokens=r.reread_tokens,
++        offsets=r.offsets,
++        restricted_recent=r.restricted_recent,
++        name_bias=r.name_bias,
++        biased_steps=r.biased_steps,
++        first_logits_sha256=r.first_logits_sha256,
++        reread_sha256=hashlib.sha256(np.asarray(r.reread_ids, dtype="<u4").tobytes()).hexdigest(),
++        elapsed_seconds=round(elapsed, 4),
++        masked_global_pairs=model.hidden,
++    )
++    if a.show_excerpts:
++        data["excerpts"] = model.decode(r.reread_ids, skip_special_tokens=False)
++    if a.json:
++        print(json.dumps(data, ensure_ascii=False), flush=True)
++    else:
++        label = f"case {case}" if case is not None else f"question {num}"
++        print(
++            f"[{label}, {r.policy}] {r.document_tokens} tokens, {r.state_bytes:,} state bytes, "
++            f"{r.reread_tokens} reread, {r.selection}, isolated={r.restricted_recent}, "
++            f"name preference={r.name_bias}, {r.biased_steps} changed steps",
++            file=sys.stderr,
++        )
++        if a.show_excerpts:
++            print(f"Excerpts: {data['excerpts']}", file=sys.stderr)
++        print(r.text, flush=True)
++    if not r.stopped:
++        print("Reached the requested output limit.", file=sys.stderr)
++
++
++def questions(a, model, q):
++    if q is not None:
++        yield q
++    for text in a.question or []:
++        yield prepare_question(model, text)
++    if a.interactive:
++        while True:
++            print("Question (/quit to exit)> ", end="", file=sys.stderr, flush=True)
++            line = sys.stdin.readline()
++            if not line or line.strip() == "/quit":
++                return
++            if line.strip():
++                try:
++                    yield prepare_question(model, line)
++                except ValueError as exc:
++                    print(str(exc), file=sys.stderr)
++
++
++def progress(done, total):
++    if done == total or done % 4096 == 0:
++        print(f"Read {done:,}/{total:,}", file=sys.stderr, flush=True)
++
++
++def main(argv=None):
++    a = parse(argv)
++    if a.case:
++        for case in a.case:
++            ids, q = example(case, a.examples)
++            if a.inspect:
++                print(
++                    json.dumps(dict(case_id=case, document_tokens=len(ids), question_tokens=len(q)))
++                )
++        if a.inspect:
++            return
++    text = a.document.read_text(encoding="utf-8-sig") if a.document else None
++    if text is not None and not text.strip():
++        raise ValueError("Empty document")
++    with Native.open(a.model, a.threads, a.gpu_layers, a.flash) as model:
++        print(f"{model.label} loaded. {a.gpu_layers} GPU layers requested.", file=sys.stderr)
++        for case in a.case or [None]:
++            ids = q = doc = None
++            if case is not None:
++                ids, q = example(case, a.examples)
++            elif text is not None:
++                ids = prepare_document(model, text, current_date=a.date)
++            if a.load_state:
++                doc = snapshot.load(model, a.load_state)
++                print(f"Restored {doc.pos:,} tokens.", file=sys.stderr)
++            elif any(mode != "standard" for mode in a.mode):
++                doc = Document(model).ingest(ids, progress)
++                if a.save_state:
++                    snapshot.save(doc, a.save_state)
++                    print(f"Saved {a.save_state.stat().st_size:,} bytes.", file=sys.stderr)
++            for number, query in enumerate(questions(a, model, q), 1):
++                try:
++                    for mode in a.mode:
++                        then = time.perf_counter()
++                        if mode == "standard":
++                            r = standard(model, ids, query, a.max_new_tokens, progress)
++                        else:
++                            r = answer(doc, query, a.max_new_tokens, mode, name_bias=not a.no_name_bias)
++                        report(model, r, case, number, time.perf_counter() - then, a)
++                except ValueError as exc:
++                    if not a.interactive:
++                        raise
++                    print(str(exc), file=sys.stderr)
++
++
++if __name__ == "__main__":
++    try:
++        main()
++    except (OSError, ValueError, RuntimeError, FloatingPointError) as exc:
++        raise SystemExit(str(exc)) from exc
+diff --git a/tools/glimmer/setup_cuda.py b/tools/glimmer/setup_cuda.py
+new file mode 100644
+--- /dev/null
++++ b/tools/glimmer/setup_cuda.py
+@@ -0,0 +1,106 @@
++"""Optional Linux x86-64 plugin for a CPU build with the CUDA 12 runtime already installed."""
++
++import argparse
++import ctypes as C
++import functools
++import hashlib
++import os
++from pathlib import Path
++import platform
++import shutil
++import sys
++import tarfile
++import tempfile
++from urllib.request import urlopen
++
++URL = "https://github.com/ggml-org/llama.cpp/releases/download/b13731/llama-b13731-bin-ubuntu-cuda-12.8-x64.tar.gz"
++ARCHIVE = "4de7e95f886d2c1e581cec5da45810ff464c7d994ea2193964ff342c0922e173"
++FILES = {
++    "libggml-cuda.so": (
++        "libggml-cuda.so",
++        243914448,
++        "37db86bf4c1e3e554a873a0e1b862d66a1ca1f910ba8d090a6bfb80aa2e3dae8",
++    ),
++    "libggml-base.so.1": (
++        "libggml-base.so.1.3.0",
++        1006200,
++        "9db44353728f709b7a98adc25edb3b6ba657fc8135d1a26d4edbbf054effb30f",
++    ),
++}
++
++ROOT = Path(__file__).resolve().parent
++DEST = ROOT / "bin" / "cuda12"
++
++
++def check_file(p, expected):
++    h = hashlib.sha256()
++    with p.open("rb") as file:
++        for buf in iter(lambda: file.read(2**20), b""):
++            h.update(buf)
++    if h.hexdigest() != expected:
++        raise ValueError(f"Unexpected CUDA library checksum for {p.name}")
++
++
++def install(path):
++    if platform.system() != "Linux" or platform.machine() != "x86_64":
++        raise SystemExit(
++            "The prebuilt option is for Linux x86-64 only. For other platforms use build.py --cuda."
++        )
++    if DEST.exists():
++        for name, (_, _, h) in FILES.items():
++            check_file(DEST / name, h)
++        return
++    DEST.parent.mkdir(parents=True, exist_ok=True)
++    with tempfile.TemporaryDirectory(dir=DEST.parent) as work:
++        temp = Path(work)
++        if path is None:
++            path = temp / "cuda.tar.gz"
++            with urlopen(URL, timeout=120) as response, path.open("xb") as f:
++                shutil.copyfileobj(response, f)
++        if path.stat().st_size != 244410279:
++            raise ValueError("Wrong CUDA package size")
++        check_file(path, ARCHIVE)
++        staging = temp / "ready"
++        staging.mkdir()
++        with tarfile.open(path, "r:gz") as tar:
++            for name, (upstream, n, h) in FILES.items():
++                member = tar.getmember("llama-b13731/" + upstream)
++                if not member.isfile() or member.size != n:
++                    raise ValueError("Unexpected CUDA release layout")
++                with tar.extractfile(member) as src, (staging / name).open("xb") as out:
++                    shutil.copyfileobj(src, out)
++                check_file(staging / name, h)
++        staging.rename(DEST)
++
++
++@functools.lru_cache(maxsize=1)
++def enable(library):
++    lib = C.CDLL(str(library))
++    if not DEST.is_dir():
++        return
++    lib.llama_supports_gpu_offload.restype = C.c_bool
++    if lib.llama_supports_gpu_offload():
++        return
++    for name, (_, _, h) in FILES.items():
++        check_file(DEST / name, h)
++    init = lib.ggml_backend_load
++    init.argtypes = [C.c_char_p]
++    init.restype = C.c_void_p
++    if not init(os.fsencode(DEST / "libggml-cuda.so")):
++        raise RuntimeError(
++            "CUDA initialization failed. Check the NVIDIA driver, libcudart.so.12 and cuBLAS 12."
++        )
++    return lib
++
++
++if __name__ == "__main__":
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument(
++        "--archive", type=Path, help="Offline official llama.cpp b13731 CUDA 12.8 release tarball"
++    )
++    try:
++        install(parser.parse_args().archive)
++        print("Installed CUDA plugin. Start run.py with --gpu-layers 99.")
++    except (OSError, ValueError) as err:
++        print(err, file=sys.stderr)
++        raise SystemExit(1)
+diff --git a/tools/glimmer/requirements.txt b/tools/glimmer/requirements.txt
+new file mode 100644
+--- /dev/null
++++ b/tools/glimmer/requirements.txt
+@@ -0,0 +1 @@
++numpy>=1.26,<3
+diff --git a/tools/glimmer/LICENSE b/tools/glimmer/LICENSE
+new file mode 100644
+--- /dev/null
++++ b/tools/glimmer/LICENSE
+@@ -0,0 +1,202 @@
++
++                                 Apache License
++                           Version 2.0, January 2004
++                        http://www.apache.org/licenses/
++
++   TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION
++
++   1. Definitions.
++
++      "License" shall mean the terms and conditions for use, reproduction,
++      and distribution as defined by Sections 1 through 9 of this document.
++
++      "Licensor" shall mean the copyright owner or entity authorized by
++      the copyright owner that is granting the License.
++
++      "Legal Entity" shall mean the union of the acting entity and all
++      other entities that control, are controlled by, or are under common
++      control with that entity. For the purposes of this definition,
++      "control" means (i) the power, direct or indirect, to cause the
++      direction or management of such entity, whether by contract or
++      otherwise, or (ii) ownership of fifty percent (50%) or more of the
++      outstanding shares, or (iii) beneficial ownership of such entity.
++
++      "You" (or "Your") shall mean an individual or Legal Entity
++      exercising permissions granted by this License.
++
++      "Source" form shall mean the preferred form for making modifications,
++      including but not limited to software source code, documentation
++      source, and configuration files.
++
++      "Object" form shall mean any form resulting from mechanical
++      transformation or translation of a Source form, including but
++      not limited to compiled object code, generated documentation,
++      and conversions to other media types.
++
++      "Work" shall mean the work of authorship, whether in Source or
++      Object form, made available under the License, as indicated by a
++      copyright notice that is included in or attached to the work
++      (an example is provided in the Appendix below).
++
++      "Derivative Works" shall mean any work, whether in Source or Object
++      form, that is based on (or derived from) the Work and for which the
++      editorial revisions, annotations, elaborations, or other modifications
++      represent, as a whole, an original work of authorship. For the purposes
++      of this License, Derivative Works shall not include works that remain
++      separable from, or merely link (or bind by name) to the interfaces of,
++      the Work and Derivative Works thereof.
++
++      "Contribution" shall mean any work of authorship, including
++      the original version of the Work and any modifications or additions
++      to that Work or Derivative Works thereof, that is intentionally
++      submitted to Licensor for inclusion in the Work by the copyright owner
++      or by an individual or Legal Entity authorized to submit on behalf of
++      the copyright owner. For the purposes of this definition, "submitted"
++      means any form of electronic, verbal, or written communication sent
++      to the Licensor or its representatives, including but not limited to
++      communication on electronic mailing lists, source code control systems,
++      and issue tracking systems that are managed by, or on behalf of, the
++      Licensor for the purpose of discussing and improving the Work, but
++      excluding communication that is conspicuously marked or otherwise
++      designated in writing by the copyright owner as "Not a Contribution."
++
++      "Contributor" shall mean Licensor and any individual or Legal Entity
++      on behalf of whom a Contribution has been received by Licensor and
++      subsequently incorporated within the Work.
++
++   2. Grant of Copyright License. Subject to the terms and conditions of
++      this License, each Contributor hereby grants to You a perpetual,
++      worldwide, non-exclusive, no-charge, royalty-free, irrevocable
++      copyright license to reproduce, prepare Derivative Works of,
++      publicly display, publicly perform, sublicense, and distribute the
++      Work and such Derivative Works in Source or Object form.
++
++   3. Grant of Patent License. Subject to the terms and conditions of
++      this License, each Contributor hereby grants to You a perpetual,
++      worldwide, non-exclusive, no-charge, royalty-free, irrevocable
++      (except as stated in this section) patent license to make, have made,
++      use, offer to sell, sell, import, and otherwise transfer the Work,
++      where such license applies only to those patent claims licensable
++      by such Contributor that are necessarily infringed by their
++      Contribution(s) alone or by combination of their Contribution(s)
++      with the Work to which such Contribution(s) was submitted. If You
++      institute patent litigation against any entity (including a
++      cross-claim or counterclaim in a lawsuit) alleging that the Work
++      or a Contribution incorporated within the Work constitutes direct
++      or contributory patent infringement, then any patent licenses
++      granted to You under this License for that Work shall terminate
++      as of the date such litigation is filed.
++
++   4. Redistribution. You may reproduce and distribute copies of the
++      Work or Derivative Works thereof in any medium, with or without
++      modifications, and in Source or Object form, provided that You
++      meet the following conditions:
++
++      (a) You must give any other recipients of the Work or
++          Derivative Works a copy of this License; and
++
++      (b) You must cause any modified files to carry prominent notices
++          stating that You changed the files; and
++
++      (c) You must retain, in the Source form of any Derivative Works
++          that You distribute, all copyright, patent, trademark, and
++          attribution notices from the Source form of the Work,
++          excluding those notices that do not pertain to any part of
++          the Derivative Works; and
++
++      (d) If the Work includes a "NOTICE" text file as part of its
++          distribution, then any Derivative Works that You distribute must
++          include a readable copy of the attribution notices contained
++          within such NOTICE file, excluding those notices that do not
++          pertain to any part of the Derivative Works, in at least one
++          of the following places: within a NOTICE text file distributed
++          as part of the Derivative Works; within the Source form or
++          documentation, if provided along with the Derivative Works; or,
++          within a display generated by the Derivative Works, if and
++          wherever such third-party notices normally appear. The contents
++          of the NOTICE file are for informational purposes only and
++          do not modify the License. You may add Your own attribution
++          notices within Derivative Works that You distribute, alongside
++          or as an addendum to the NOTICE text from the Work, provided
++          that such additional attribution notices cannot be construed
++          as modifying the License.
++
++      You may add Your own copyright statement to Your modifications and
++      may provide additional or different license terms and conditions
++      for use, reproduction, or distribution of Your modifications, or
++      for any such Derivative Works as a whole, provided Your use,
++      reproduction, and distribution of the Work otherwise complies with
++      the conditions stated in this License.
++
++   5. Submission of Contributions. Unless You explicitly state otherwise,
++      any Contribution intentionally submitted for inclusion in the Work
++      by You to the Licensor shall be under the terms and conditions of
++      this License, without any additional terms or conditions.
++      Notwithstanding the above, nothing herein shall supersede or modify
++      the terms of any separate license agreement you may have executed
++      with Licensor regarding such Contributions.
++
++   6. Trademarks. This License does not grant permission to use the trade
++      names, trademarks, service marks, or product names of the Licensor,
++      except as required for reasonable and customary use in describing the
++      origin of the Work and reproducing the content of the NOTICE file.
++
++   7. Disclaimer of Warranty. Unless required by applicable law or
++      agreed to in writing, Licensor provides the Work (and each
++      Contributor provides its Contributions) on an "AS IS" BASIS,
++      WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or
++      implied, including, without limitation, any warranties or conditions
++      of TITLE, NON-INFRINGEMENT, MERCHANTABILITY, or FITNESS FOR A
++      PARTICULAR PURPOSE. You are solely responsible for determining the
++      appropriateness of using or redistributing the Work and assume any
++      risks associated with Your exercise of permissions under this License.
++
++   8. Limitation of Liability. In no event and under no legal theory,
++      whether in tort (including negligence), contract, or otherwise,
++      unless required by applicable law (such as deliberate and grossly
++      negligent acts) or agreed to in writing, shall any Contributor be
++      liable to You for damages, including any direct, indirect, special,
++      incidental, or consequential damages of any character arising as a
++      result of this License or out of the use or inability to use the
++      Work (including but not limited to damages for loss of goodwill,
++      work stoppage, computer failure or malfunction, or any and all
++      other commercial damages or losses), even if such Contributor
++      has been advised of the possibility of such damages.
++
++   9. Accepting Warranty or Additional Liability. While redistributing
++      the Work or Derivative Works thereof, You may choose to offer,
++      and charge a fee for, acceptance of support, warranty, indemnity,
++      or other liability obligations and/or rights consistent with this
++      License. However, in accepting such obligations, You may act only
++      on Your own behalf and on Your sole responsibility, not on behalf
++      of any other Contributor, and only if You agree to indemnify,
++      defend, and hold each Contributor harmless for any liability
++      incurred by, or claims asserted against, such Contributor by reason
++      of your accepting any such warranty or additional liability.
++
++   END OF TERMS AND CONDITIONS
++
++   APPENDIX: How to apply the Apache License to your work.
++
++      To apply the Apache License to your work, attach the following
++      boilerplate notice, with the fields enclosed by brackets "[]"
++      replaced with your own identifying information. (Don't include
++      the brackets!)  The text should be enclosed in the appropriate
++      comment syntax for the file format. We also recommend that a
++      file or class name and description of purpose be included on the
++      same "printed page" as the copyright notice for easier
++      identification within third-party archives.
++
++   Copyright [yyyy] [name of copyright owner]
++
++   Licensed under the Apache License, Version 2.0 (the "License");
++   you may not use this file except in compliance with the License.
++   You may obtain a copy of the License at
++
++       http://www.apache.org/licenses/LICENSE-2.0
++
++   Unless required by applicable law or agreed to in writing, software
++   distributed under the License is distributed on an "AS IS" BASIS,
++   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++   See the License for the specific language governing permissions and
++   limitations under the License.
+diff --git a/tools/glimmer/USAGE_POLICY.md b/tools/glimmer/USAGE_POLICY.md
+new file mode 100644
+--- /dev/null
++++ b/tools/glimmer/USAGE_POLICY.md
+@@ -0,0 +1,46 @@
++# Muse Glimmer Usage Policy
++
++Meta is committed to promoting safe and fair use of its tools and features, including Muse Glimmer. This Usage Policy (“Policy”) applies to your access or use of Muse Glimmer. The most recent copy of this policy can be found at: [https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B/blob/main/USAGE\_POLICY](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B/blob/main/USAGE_POLICY.md)
++
++## Prohibited Uses
++
++We want everyone to use Muse Glimmer safely and responsibly. Muse Glimmer is not intended for individuals under the age of 18\.
++
++You should not use, or allow others to use, Muse Glimmer to:
++
++1. **Violate the law or others' rights, including to:**
++   1. Engage in, promote, generate, contribute to, encourage, plan, incite, or further illegal or unlawful activity or content, such as:
++      1. Violence or terrorism
++      2. Exploitation or harm to children, including the solicitation, creation, acquisition, or dissemination of child exploitative content or failure to report Child Sexual Abuse Material
++      3. Human trafficking, exploitation, and sexual violence
++      4. The illegal distribution of information or materials to minors, including obscene materials, or failure to employ legally required age-gating in connection with such information or materials
++      5. Sexual solicitation
++      6. Any other criminal activity
++   2. Engage in, promote, incite, or facilitate the harassment, abuse, threatening, or bullying of individuals or groups of individuals
++   3. Engage in, promote, incite, or facilitate discrimination or other unlawful or harmful conduct in the provision of employment, employment benefits, credit, housing, other economic benefits, or other essential goods and services
++   4. Engage in the unauthorized or unlicensed practice of any profession including, but not limited to, financial, legal, medical/health, or related professional practices
++   5. Collect, process, disclose, generate, or infer private or sensitive information about individuals, including information about individuals' identity, health, or demographic information, unless you have obtained the right to do so in accordance with applicable law
++   6. Engage in or facilitate any action or generate any content that infringes, misappropriates, or otherwise violates any third-party rights, including the outputs or results of any products or services using Muse Glimmer
++   7. Create, generate, or facilitate the creation of malicious code, malware, computer viruses or do anything else that could disable, overburden, interfere with or impair the proper working, integrity, operation or appearance of a website or computer system
++   8. Engage in any action, or facilitate any action, to intentionally circumvent or remove usage restrictions or other safety measures, or to enable functionality disabled by Meta
++2. **Engage in, promote, incite, facilitate, or assist in the planning or development of activities that present a risk of death or bodily harm to individuals, including use of Muse Glimmer related to the following:**
++   1. Military, warfare, nuclear industries or applications, espionage, use for materials or activities that are subject to the International Traffic Arms Regulations (ITAR) maintained by the United States Department of State or to the U.S. Biological Weapons Anti-Terrorism Act of 1989 or the Chemical Weapons Convention Implementation Act of 1997
++   2. Guns and illegal weapons (including weapon development)
++   3. Illegal drugs and regulated/controlled substances
++   4. Operation of critical infrastructure, transportation technologies, or heavy machinery
++   5. Self-harm or harm to others, including suicide, cutting, and eating disorders
++   6. Any content intended to incite or promote violence, abuse, or any infliction of bodily harm to an individual
++3. **Intentionally deceive or mislead others, including use of Muse Glimmer related to the following:**
++   1. Generating, promoting, or furthering fraud or the creation or promotion of disinformation
++   2. Generating, promoting, or furthering defamatory content, including the creation of defamatory statements, images, or other content
++   3. Generating, promoting, or further distributing spam
++   4. Impersonating another individual without consent, authorization, or legal right
++   5. Representing that the use of Muse Glimmer or outputs are human generated
++   6. Generating or facilitating false online engagement, including fake reviews and other means of fake online engagement
++4. **Fail to appropriately disclose to end users any known dangers of your AI system**
++5. **Interact with third party tools, models, or software designed to generate unlawful content or engage in unlawful or harmful conduct and/or represent that the outputs of such tools, models, or software are associated with Meta or Muse Glimmer**
++
++Please report any violation of this Policy, software "bug," or other problems that could lead to a violation of this Policy through one of the following means:
++
++* Reporting issues with the model: [https://huggingface.co/meta-models/](https://huggingface.co/meta-models/)
++* Reporting bugs and security concerns: [https://facebook.com/whitehat/info](https://facebook.com/whitehat/info)
+diff --git a/tools/glimmer/examples/warehouse-ja.txt b/tools/glimmer/examples/warehouse-ja.txt
+new file mode 100644
+--- /dev/null
++++ b/tools/glimmer/examples/warehouse-ja.txt
+@@ -0,0 +1,974 @@
++倉庫の検品記録です。品番から管理番号を引き、管理番号に対応する色を確認します。
++
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++RX472 QP834
++QP834 COBALT
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
++定期点検では変更なし。
+diff --git a/tools/glimmer/gmr/__init__.py b/tools/glimmer/gmr/__init__.py
+new file mode 100644
+--- /dev/null
++++ b/tools/glimmer/gmr/__init__.py
+@@ -0,0 +1 @@
++"""GlimmerMosaic GGUF inference package."""
+diff --git a/tools/glimmer/gmr/archive.py b/tools/glimmer/gmr/archive.py
+new file mode 100644
+--- /dev/null
++++ b/tools/glimmer/gmr/archive.py
+@@ -0,0 +1,439 @@
++"""Select and retain bounded, verbatim passages before a question is known."""
++
++from __future__ import annotations
++from collections import Counter
++import hashlib
++import re
++import math
++import numpy as np
++
++SLOTS = 4096
++_WIDTH = 24
++_ROW = np.dtype(
++    [("ids", "<i4", (_WIDTH,)), ("priority", "<f4"), ("end_pos", "<i4"), ("pattern", "<u8"), ("partial", "u1")]
++)
++_WORDS = re.compile(r"\w+", re.UNICODE)
++_NUMBER = re.compile(r"\d+")
++_FLAG = np.uint64(1 << 63)
++_FAMILY = np.uint64(0x7FFFFFFF00000000)
++_CODE = np.uint64(0x7FFFFFFFFFFFFFFF)
++
++
++def _flat(x):
++    x = x.detach().cpu() if hasattr(x, "detach") else x
++    x = x.numpy() if hasattr(x, "numpy") and not isinstance(x, np.ndarray) else x
++    return np.asarray(x).reshape(-1)
++
++
++def _raw_row(ids):
++    if hasattr(ids, "detach"):
++        ids = ids.detach().cpu()
++    if hasattr(ids, "numpy") and not isinstance(ids, np.ndarray):
++        ids = ids.numpy()
++    row = np.asarray(ids, dtype=np.int32).reshape(-1)
++    if row.size != _WIDTH:
++        raise ValueError("ids must contain 24 elements")
++    return row
++
++
++def _hash(data):
++    return int.from_bytes(hashlib.blake2s(data.encode(), digest_size=4).digest(), "little")
++
++
++def _features(tok, row):
++    active = row[row >= 0].tolist()
++    text = tok.decode(active, skip_special_tokens=False)
++    terms = _WORDS.findall(text.casefold())
++    # Collapse repeated numeric telemetry but retain a single varying identifier.
++    if len(_NUMBER.findall(text)) > 1:
++        terms = [_NUMBER.sub("#", w) for w in terms]
++    whole = text.endswith(("\n", "\r")) or text.rstrip().endswith((".", "!", "?", "。", "！", "？"))
++    phrase = "\x1f".join(terms)
++    specific = _hash(phrase)
++    eligible = whole and len(terms) >= 5
++    if eligible:
++        opening = " ".join(_NUMBER.sub("#", w) for w in terms[:3])
++        family = _hash(f"{len(terms)}\x1f{opening}") & 0x7FFFFFFF
++    else:
++        family = specific & 0x7FFFFFFF
++    return np.uint64((family << 32) | specific), terms, eligible, len(active)
++
++
++def _association_shape(terms, others):
++    # Require independent variation, separated by a stable lexical unit.
++    # Consecutive tokens of a multi-word name count as only one field.
++    if len(others) < 2:
++        return False
++    changing = [any(peer[j] != word for peer in others) for j, word in enumerate(terms)]
++    return sum(v and (i == 0 or not changing[i - 1]) for i, v in enumerate(changing)) >= 2
++
++
++def _parts(words, pivot):
++    """Match a three-word interior phrase; leave fields on either side."""
++    for pos in range(1, len(words) - 3):
++        if words[pos : pos + 3] == pivot:
++            return tuple(words[:pos]), tuple(words[pos + 3 :])
++    return None
++
++
++def _evidence(words, peers):
++    """Verify the words, not just a hash or a common tail/one changing name."""
++    if len(peers) < 2:
++        return []
++    mid = (len(words) - 3) // 2
++    for p in sorted(range(1, len(words) - 3), key=lambda j: (abs(j - mid), j)):
++        phrase = words[p : p + 3]
++        if not any(w.isalpha() for w in phrase):
++            continue
++        lhs, rhs = tuple(words[:p]), tuple(words[p + 3 :])
++        matching = []
++        left, right = {lhs}, {rhs}
++        for index, terms in peers:
++            split = _parts(terms, phrase)
++            if split is None:
++                continue
++            a, b = split
++            if abs(len(a) - len(lhs)) > 1 or abs(len(b) - len(rhs)) > 1:
++                continue
++            matching.append(index)
++            left.add(a)
++            right.add(b)
++        if len(matching) >= 2 and len(left) > 1 and len(right) > 1:
++            return matching
++    return []
++
++
++def _internal_matches(ids, row, n):
++    """Cheap prefilter. Search anywhere in each row, not at a fixed offset."""
++    j = max(1, (n - 2) // 2)
++    x, y = row[j : j + 2]
++    return np.flatnonzero(np.any((ids[:, 1:-2] == x) & (ids[:, 2:-1] == y), axis=1))
++
++
++class Archive:
++    """One pending row, and up to 4,096 completed passages of 24 token IDs."""
++
++    def __init__(self, tokenizer):
++        self.tokenizer = tokenizer
++        self.slots = SLOTS
++        self._mem = np.zeros(self.slots + 1, dtype=_ROW)
++        self._mem["ids"] = -1
++
++    def _decode(self, tid):
++        return self.tokenizer.decode([int(tid)], skip_special_tokens=False)
++
++    def _archive_evicted(self, ct, cs, ev_sal, ev_noise, start, n):
++        toks = _flat(ct)[: max(0, int(n))]
++        m = int(toks.size)
++        if n <= 0 or m <= 0:
++            return
++        cnt = Counter(_flat(ct).tolist())
++        sal = _flat(ev_sal)
++        noise = None if ev_noise is None else _flat(ev_noise)
++        start = int(start)
++        pend = self._mem[-1]
++        partial = bool(pend["partial"])
++        p_ids = pend["ids"].copy()
++        seed = bool(pend["priority"] < 0)
++        p_sal = 0.0 if seed else max(0.0, float(pend["priority"]))
++        neg = np.flatnonzero(p_ids < 0)
++        p_len = int(neg[0]) if neg.size else _WIDTH
++        p_end = int(pend["end_pos"])
++
++        def emit(plen, prio, end):
++            if plen >= 3:
++                row = np.full(_WIDTH, -1, np.int32)
++                row[:plen] = p_ids[:plen]
++                div, seen = 0.0, set()
++                for t in row[:plen]:
++                    ti = int(t)
++                    if ti < 0 or ti in seen:
++                        continue
++                    seen.add(ti)
++                    if self._decode(ti).strip().isalpha():
++                        c = cnt.get(ti, 0)
++                        div += min(1.0, 3.0 / c) if c else 1.0
++                div = min(12.0, div)
++                self._insert(row, prio + 2.0 * div, end)
++                rows = self._mem[:-1]
++                rows["partial"][rows["end_pos"] == end] = int(partial)
++
++        for i in range(m):
++            tid = int(toks[i])
++            if tid < 0 or tid == 200000:
++                continue
++            if "\n" in self._decode(tid):
++                if not seed and p_len:
++                    p_ids[p_len] = tid
++                    p_len += 1
++                    p_end = start + i + 1
++                    emit(p_len, p_sal, p_end)
++                p_ids[:] = -1
++                p_len, p_sal, p_end, seed = 0, 0.0, 0, False
++                partial = False
++                continue
++            if seed:
++                p_sal = 0.0
++            seed = False
++            if noise is None or i >= noise.size or not bool(noise[i]):
++                v = float(sal[i]) if i < sal.size else 0.0
++                p_sal = max(p_sal, min(12.0, v))
++            p_ids[p_len] = tid
++            p_len += 1
++            p_end = start + i + 1
++            if p_len == _WIDTH:
++                emit(p_len, p_sal, p_end)
++                last6 = p_ids[_WIDTH - 6 :].copy()
++                p_ids.fill(-1)
++                p_ids[:6] = last6
++                p_len, p_sal, seed = 6, -1.0, True
++                partial = True
++        pend["partial"] = int(partial)
++        pend["ids"][:], pend["priority"], pend["end_pos"] = p_ids, p_sal, p_end
++
++    def _admit(self, ids, prio, end_pos):
++        row = _raw_row(ids)
++        if not math.isfinite(float(prio)):
++            raise ValueError("non-finite priority")
++        table = self._mem[:-1]
++        active = table["ids"][:, 0] >= 0
++        codes = table["pattern"]
++        code, terms, eligible, n = _features(self.tokenizer, row)
++        same = np.flatnonzero(active & ((codes & _CODE) == code))
++        # Never merge two different original token sequences on a hash match.
++        quality = np.float32(min(1.0, max(0.0, float(prio)) / (12 + 2 * min(n, 12))))
++        if same.size:
++            identical = same[np.all(table["ids"][same] == row[None, :], axis=1)]
++            if identical.size:
++                j = int(identical[0])
++                table["priority"][j] = max(float(table["priority"][j]), float(quality))
++                table["end_pos"][j] = max(int(end_pos), int(table["end_pos"][j]))
++                return
++        family = np.flatnonzero(active & ((codes & _FAMILY) == (code & _FAMILY)))
++        recognized = False
++        if eligible and family.size >= 2:
++            recognized = bool(np.any(codes[family] & _FLAG))
++            if not recognized:
++                # Deterministic bounded sample. No cross-document auxiliary dictionary.
++                sample = (
++                    family
++                    if family.size <= 6
++                    else family[np.linspace(0, family.size - 1, 6, dtype=int)]
++                )
++                other = []
++                for j in sample:
++                    c, w, ok, _ = _features(self.tokenizer, table["ids"][j])
++                    if ok and len(w) == len(terms) and (c & _FAMILY) == (code & _FAMILY):
++                        other.append(w)
++                recognized = _association_shape(terms, other)
++            if recognized:
++                codes[family] |= _FLAG
++                code |= _FLAG
++        free = np.flatnonzero(~active)
++        if free.size:
++            j = int(free[0])
++        else:
++            limited = False
++            if same.size >= 2:
++                pool = same
++                limited = True
++            elif family.size >= max(4, self.slots // 4):
++                pool = family
++                limited = True
++            else:
++                pool = np.arange(self.slots)
++            # A short probation lets a new format exhibit variation even after
++            # saturation. It cannot occupy more than one sixteenth of the slots.
++            if not limited:
++                recent = np.flatnonzero(table["end_pos"] > int(end_pos) - 2048)
++                cap = max(1, self.slots // 16)
++                if recent.size >= cap:
++                    order = np.lexsort((recent, table["end_pos"][recent]))
++                    recent = recent[order[-(cap - 1) :]] if cap > 1 else recent[:0]
++                movable = np.ones(self.slots, dtype=bool)
++                movable[recent] = False
++                pool = np.flatnonzero(movable)
++            scores = table["priority"][pool] + ((codes[pool] & _FLAG) != 0).astype(
++                np.float32
++            ) * np.float32(1.5)
++            best = scores.min()
++            tied = pool[scores == best]
++            j = int(tied[np.argmin(table["end_pos"][tied])])
++            candidate = float(quality) + (1.5 if recognized else 0.0)
++            if limited and candidate + 1e-6 < float(best):
++                return
++            if not limited and best >= 1.5 and not recognized:
++                return
++        table["ids"][j] = row
++        table["priority"][j] = quality
++        table["end_pos"][j] = end_pos
++        codes[j] = code
++
++    def _identify(self, ids, end_pos):
++        table = self._mem[:-1]
++        row = _raw_row(ids)
++        found = np.flatnonzero(table["end_pos"] == int(end_pos))
++        if not found.size:
++            return
++        found = found[np.all(table["ids"][found] == row, axis=1)]
++        if not found.size:
++            return
++        index = int(found[0])
++        codes = table["pattern"]
++        if codes[index] & _FLAG:
++            return
++        _, terms, eligible, n = _features(self.tokenizer, row)
++        if not eligible or n < 6:
++            return
++        group = _internal_matches(table["ids"], row, n)
++        group = group[group != index]
++        if len(group) < 2 or len(group) >= max(4, self.slots // 4):
++            return
++        if len(group) > 12:
++            group = group[np.linspace(0, len(group) - 1, 12, dtype=int)]
++        peers = []
++        for j in group:
++            _, other, ok, _ = _features(self.tokenizer, table["ids"][j])
++            if ok:
++                peers.append((int(j), other))
++        matched = _evidence(terms, peers)
++        if matched:
++            codes[matched + [index]] |= _FLAG
++
++    def _insert(self, ids, prio, end_pos):
++        # A row can qualify via a recurring phrase or linked identifiers.
++        self._admit(ids, prio, end_pos)
++        self._identify(ids, end_pos)
++        protect(self, ids, end_pos)
++
++    def _rank_by_overlap(self, query_ids, k=6):
++        q = [int(x) for x in _flat(query_ids) if int(x) >= 0] if k > 0 else []
++        arr = self._mem[:-1]
++        idx = np.flatnonzero(arr["ids"][:, 0] >= 0) if q else np.empty(0, dtype=np.int64)
++        if idx.size == 0:
++            return []
++        ids, ends = arr["ids"][idx], arr["end_pos"][idx]
++        n, scores = int(idx.size), np.zeros(int(idx.size), dtype=np.float64)
++
++        def idf(df):
++            return np.log((n + 1.0) / (df + 1.0)) + 1.0
++
++        def rank(sc, mask=None):
++            pool = np.flatnonzero(sc > 0)
++            if mask is not None:
++                pool = pool[mask[pool]]
++            if not pool.size:
++                return pool
++            return pool[np.lexsort((pool, -ends[pool], -sc[pool]))]
++
++        for t in dict.fromkeys(q):
++            hit = np.any(ids == t, axis=1)
++            if hit.any():
++                scores += idf(int(hit.sum())) * hit
++        for a, b in dict.fromkeys(zip(q[:-1], q[1:])):
++            hit = np.any((ids[:, :-1] == a) & (ids[:, 1:] == b), axis=1)
++            if hit.any():
++                scores += 2.0 * idf(int(hit.sum())) * hit
++        direct = rank(scores)
++        if not direct.size:
++            return []
++        seeds, qset = direct[:2], set(q)
++        terms, seen = [], set()
++        for ti in (int(x) for s in seeds for x in ids[s]):
++            if ti < 0 or ti in qset or ti in seen:
++                continue
++            seen.add(ti)
++            if self._decode(ti).strip().isalpha():
++                terms.append(ti)
++        linked = np.empty(0, dtype=np.int64)
++        if terms:
++            ls = np.zeros(n, dtype=np.float64)
++            for t in terms:
++                hit = np.any(ids == t, axis=1)
++                df = int(hit.sum())
++                if 0 < df <= 6:
++                    ls += idf(df) * hit
++            mask = np.ones(n, dtype=bool)
++            mask[seeds] = False
++            linked = rank(ls, mask)[:2]
++        chosen = []
++        for j in [*direct[:2], *linked, *direct[2:]]:
++            jj = int(j)
++            if jj not in chosen:
++                chosen.append(jj)
++                if len(chosen) >= k:
++                    break
++        chosen.sort(key=lambda j: (int(ends[j]), int(idx[j])))
++        return [int(t) for j in chosen for t in ids[j] if int(t) >= 0]
++
++
++def labels(text):
++    out = set()
++    # Extract ASCII codes even when a Japanese particle immediately follows.
++    text = re.sub(r"(?<=[A-Za-z0-9_])(?=[^\x00-\x7f])|(?<=[^\x00-\x7f])(?=[A-Za-z0-9_])", " ", text)
++    for word in re.findall(r"\w+(?:[.-]\w+)*", text, re.U):
++        if not (2 <= len(word) <= 64):
++            continue
++        if word.isdecimal():
++            if len(word) >= 3:
++                out.add(word)
++            continue
++        letters = "".join(ch for ch in word if ch.isalpha())
++        if not letters:
++            continue
++        if (
++            any(ch.isdigit() for ch in word)
++            or "_" in word
++            or (len(letters) >= 4 and letters.isupper())
++            or (not letters.islower() and re.search(r"[a-z][A-Z]", word))
++        ):
++            out.add(word)
++    return out
++
++
++def relation(tok, ids):
++    if len(ids) > 24 or any(i >= 200000 for i in ids):
++        return False
++    line = tok.decode(ids, skip_special_tokens=False)
++    return line.endswith("\n") and 2 <= len(line.strip().split()) <= 6 and len(labels(line)) >= 2
++
++
++def protect(s, ids, end):
++    """Probation for relationships where a saturated archive is protected."""
++    flat = np.asarray(ids, dtype=np.int32)
++    if not relation(s.tokenizer, flat[flat >= 0].tolist()):
++        return
++    rows = s._mem[:-1]
++    present = np.flatnonzero(rows["end_pos"] == end)
++    if len(present):
++        rows["pattern"][present] |= _FLAG
++        rows["priority"][present] = np.float32(2.0)
++        return
++    if not np.all(rows["ids"][:, 0] >= 0):
++        return
++    # At most the oldest low priority entry, never a recent protected row.
++    # Never let a forced insertion evict another protected relation.
++    candidates = np.flatnonzero((rows["end_pos"] <= end - 2048) & ((rows["pattern"] & _FLAG) == 0))
++    if not len(candidates):
++        # Make room amid generic protected families without replacing an
++        # earlier protected relationship. Reserve at most one sixteenth.
++        if int((rows["priority"] > 1.0).sum()) >= max(1, len(rows) // 16):
++            return
++        base = np.flatnonzero((rows["end_pos"] <= end - 2048) & (rows["priority"] <= 1.0))
++        candidates = np.asarray(
++            [
++                j
++                for j in base
++                if not relation(s.tokenizer, rows["ids"][j][rows["ids"][j] >= 0].tolist())
++            ],
++            dtype=np.int64,
++        )
++        if not len(candidates):
++            return
++    code, _, _, _ = _features(s.tokenizer, flat)
++    p = rows["priority"][candidates]
++    j = candidates[np.lexsort((candidates, rows["end_pos"][candidates], p))[0]]
++    rows["ids"][j] = flat
++    rows["priority"][j] = np.float32(2.0)
++    rows["pattern"][j] = code | _FLAG
++    rows["end_pos"][j] = end
+diff --git a/tools/glimmer/gmr/inputs.py b/tools/glimmer/gmr/inputs.py
+new file mode 100644
+--- /dev/null
++++ b/tools/glimmer/gmr/inputs.py
+@@ -0,0 +1,84 @@
++"""Plain-text prompts and pinned examples. No reference answers are loaded."""
++
++from __future__ import annotations
++from datetime import date
++from functools import lru_cache
++from pathlib import Path
++from urllib.request import urlopen
++import csv
++import hashlib
++import io
++import struct
++import zipfile
++
++DATASET = "Eureka-COM/GlimmerMosaic-Eval"
++REVISION = "d34b63cf4dc4a16ebbdfacc0138996ea9fac7038"
++INPUTS = {
++    "documents.csv": "9a984ff51c7e1cf8d5ce47bf614e38681c740f7b7b2b6d3d11d751c9e43545bd",
++    "model-inputs.zip": "548c2037a0b8898e39e3f6cdeb64500624038fac71d3fa03ab55124a5797bbcf",
++}
++
++# Single-user, text-only prefix rendered from Muse Glimmer chat_template.jinja.
++# SHA-256 of the source template: ea996e9c9830d740c1527fbd51a3dd88ef2633bbfce9a6e969b2d617af5f5be3
++PREFIX = '<|begin_of_text|><|start|>system<|message|>You are an open source large language model trained by Meta Superintelligence Labs\n\nKnowledge cutoff: 2026-02-28.\n\nCurrent date: DATE_PLACEHOLDER.\n\nReasoning strength: 512.\n\nUse the appropriate recipient for each message:\n\n- "self": private reasoning and tool planning.\n- "commentary": user-visible intermediate updates while the assistant will continue working, including messages sent to the user before or between tool calls.\n- "user": messages that end the assistant turn, such as a completed response or clarification question that waits for the user\'s reply; do not use for pre-tool updates or partial responses.\n\n# Valid recipients: "self", "commentary", "user".<|eot|><|start|>user<|message|>'
++
++
++def digest(data):
++    return hashlib.sha256(data).hexdigest()
++
++
++@lru_cache(maxsize=2)
++def _artifacts(folder):
++    files = {}
++    for name, h in INPUTS.items():
++        if folder:
++            raw = (Path(folder) / name).read_bytes()
++        else:
++            url = f"https://huggingface.co/datasets/{DATASET}/resolve/{REVISION}/comparison/{name}"
++            with urlopen(url, timeout=45) as response:
++                raw = response.read(4 * 1024 * 1024)
++        if digest(raw) != h:
++            raise ValueError(f"Incorrect example artifact {name}")
++        files[name] = raw
++    rows = {
++        v["case_id"]: v for v in csv.DictReader(io.StringIO(files["documents.csv"].decode("utf-8")))
++    }
++    return rows, files["model-inputs.zip"]
++
++
++def example(case_id, folder=None):
++    """Read only the document index and token IDs. No question-dependent state in the reader."""
++    rows, raw = _artifacts(folder)
++    key = str(case_id)
++    if key not in rows:
++        raise ValueError("Unknown example. See documents.csv for case IDs.")
++    row = rows[key]
++    with zipfile.ZipFile(io.BytesIO(raw)) as z:
++        b = z.read(key + ".u32le")
++    pos = int(row["document_tokens"])
++    if digest(b) != row["input_sha256"] or digest(b[pos * 4 :]) != row["question_sha256"]:
++        raise ValueError("Invalid input or question split")
++    ids = list(struct.unpack(f"<{int(row['input_tokens'])}I", b))
++    return ids[:pos], ids[pos:]
++
++
++def _validate_user_text(text):
++    if not text or not text.strip():
++        raise ValueError("Provide non-empty UTF-8 text")
++    if "<|" in text:
++        raise ValueError("Reserved chat delimiters (<|) are not accepted in plain text")
++
++
++def prepare_document(tok, text, *, current_date=None):
++    _validate_user_text(text)
++    date_field = (
++        date.fromisoformat(current_date).isoformat() if current_date else date.today().isoformat()
++    )
++    prompt = PREFIX.replace("DATE_PLACEHOLDER", date_field) + text.rstrip("\r\n") + "\n"
++    return tok.encode(prompt, add_special_tokens=False).ids
++
++
++def prepare_question(tok, text):
++    _validate_user_text(text)
++    suffix = "Question: " + text.strip() + "<|eot|><|start|>assistant to=user<|message|>"
++    return tok.encode(suffix, add_special_tokens=False).ids
+diff --git a/tools/glimmer/gmr/native.py b/tools/glimmer/gmr/native.py
+new file mode 100644
+--- /dev/null
++++ b/tools/glimmer/gmr/native.py
+@@ -0,0 +1,261 @@
++"""Synchronous access to the bundled llama.cpp bridge. No PyTorch or dense weight copy."""
++
++from __future__ import annotations
++
++import ctypes as C
++import hashlib
++import json
++import os
++from pathlib import Path
++import sys
++from types import SimpleNamespace
++
++import numpy as np
++
++ROOT = Path(__file__).resolve().parents[1]
++ABI = 1373101
++CAPACITY = 5376
++TILE = 128
++OFFICIAL = (202048, 1048576, 52, 6656, 32, 2, 2048, 39)
++RELEASE = "b23a0da2acc2a0afa05c5c4bb79ae21efa08f41f"
++WINDOW = 4096
++PINS = 1016
++MAX_STATE = 180 * 1024 * 1024
++MANIFEST = json.loads((ROOT / "models.json").read_bytes())
++
++
++def check_model(filename):
++    """Check the entire selected release, including every file of a split model."""
++    path = Path(filename).expanduser().absolute()
++    if not path.is_file():
++        raise ValueError("Model file not found. Pass a downloaded .gguf file with --model.")
++    size = path.stat().st_size
++    candidates = [name for name, (n, h) in MANIFEST.items() if size == n and "-BF16-" not in name]
++    if path.name in MANIFEST and "-BF16-" in path.name:
++        names = sorted(n for n in MANIFEST if "-BF16-" in n)
++        if path.name != names[0]:
++            raise ValueError("Open the first BF16 shard, with all 15 files beside it")
++        parts = [(path.parent / n, n) for n in names]
++        label = "BF16"
++    elif len(candidates) == 1:
++        name = candidates[0]
++        if path.name in MANIFEST and path.name != name:
++            raise ValueError("Model name and file size disagree")
++        parts = [(path, name)]
++        label = name.split("30B-")[1].removesuffix(".gguf")
++    else:
++        raise ValueError(
++            "Unknown or incomplete GlimmerMosaic release. Use one of the six published formats."
++        )
++    checks = []
++    for f, n in parts:
++        length, h = MANIFEST[n]
++        if not f.is_file() or f.stat().st_size != length:
++            raise ValueError(f"Missing or incomplete model file: {f.name}")
++        print(f"Verifying {f.name} ({length / 1e9:.2f} GB)...", file=sys.stderr, flush=True)
++        digest = hashlib.sha256()
++        with f.open("rb") as stream:
++            for block in iter(lambda: stream.read(8 * 1024 * 1024), b""):
++                digest.update(block)
++        if digest.hexdigest() != h:
++            raise ValueError(f"Model checksum mismatch: {f.name}")
++        checks.append(h)
++    identity = (
++        checks[0] if len(checks) == 1 else hashlib.sha256("".join(checks).encode()).hexdigest()
++    )
++    return path, label, identity
++
++
++def locate():
++    ext = {"darwin": ".dylib", "win32": ".dll"}.get(sys.platform, ".so")
++    for d in (ROOT / "build" / "bin" / "Release", ROOT / "build" / "bin", ROOT / "bin"):
++        f = d / ("gmreader" + ext)
++        if f.is_file():
++            return f
++    raise RuntimeError("Build gmreader first with python build.py in the package directory.")
++
++
++def bind(path):
++    lib = C.CDLL(str(path))
++    lib.gm_error.restype = C.c_char_p
++    if lib.gm_version() != ABI:
++        raise RuntimeError("Library version mismatch. Rebuild this release.")
++    p, i, z, b = C.c_void_p, C.c_int, C.c_size_t, C.c_char_p
++    sig = {
++        "open": [b, i, i, p, p],
++        "close": [p],
++        "begin": [p, i, i, i],
++        "eval": [p, p, i, i, i, i, i, p, z, p],
++        "save": [p, p, z],
++        "size": [p, p],
++        "restore": [p, p, z, i],
++        "encode": [p, b, i, p, i, p],
++        "decode": [p, p, i, p, i, i, p],
++        "mask": [i, i, i, i, p, i, p],
++    }
++    for name, args in sig.items():
++        fn = getattr(lib, "gm_" + name)
++        fn.argtypes = args
++        fn.restype = None if name == "close" else i
++    return lib
++
++
++class Native:
++    """Single-owner native reader. Never call the same object from multiple threads."""
++
++    @classmethod
++    def open(cls, filename, threads=2, gpu_layers=0, flash=False):
++        path, label, identity = check_model(filename)
++        return cls(path, identity, label, threads, gpu_layers, flash, OFFICIAL)
++
++    def __init__(self, path, identity, label, threads, gpu_layers, flash, expected, library=None):
++        if not (1 <= threads <= 256 and 0 <= gpu_layers <= 999):
++            raise ValueError("Use 1 to 256 threads and 0 to 999 GPU layers")
++        shared = library or locate()
++        self.lib = bind(shared)
++        if gpu_layers:
++            from setup_cuda import enable
++
++            enable(shared)
++        self.identity = identity
++        self.label = label
++        self.flash = bool(flash)
++        self.h = C.c_void_p()
++        shape = (C.c_int32 * 8)()
++        self._check(
++            self.lib.gm_open(os.fsencode(path), gpu_layers, threads, C.byref(self.h), shape)
++        )
++        self.shape = tuple(shape)
++        if self.shape != tuple(expected):
++            self.close()
++            raise ValueError(f"Incorrect model architecture {self.shape}")
++        self.vocab_size, self.max_positions = self.shape[:2]
++        self.pos = 0
++        self.context = None
++        self.bounded = False
++        self.checked = self.hidden = 0
++
++    def __enter__(self):
++        return self
++
++    def __exit__(self, *args):
++        self.close()
++
++    def close(self):
++        if self.h:
++            self.lib.gm_close(self.h)
++            self.h = C.c_void_p()
++
++    def _check(self, status):
++        if status:
++            message = self.lib.gm_error() or b"llama.cpp failed"
++            raise RuntimeError(message.decode("utf8", "replace"))
++
++    def begin(self, standard_capacity=None):
++        size = CAPACITY if standard_capacity is None else int(standard_capacity)
++        if not 128 <= size <= self.max_positions:
++            raise ValueError("Invalid KV capacity")
++        self._check(self.lib.gm_begin(self.h, size, int(standard_capacity is None), self.flash))
++        self.context = size
++        self.bounded = standard_capacity is None
++        self.pos = self.checked = self.hidden = 0
++
++    def push(self, tokens, all_logits=False, scope=None):
++        values = np.ascontiguousarray(tokens, dtype=np.int32)
++        n = values.size
++        if values.ndim != 1 or not 1 <= n <= TILE:
++            raise ValueError("Invalid block")
++        mode, doc = (0, 0) if scope is None else (2 if scope[1] else 1, scope[0])
++        logits = np.empty((n if all_logits else 1, self.vocab_size), dtype=np.float32)
++        counters = (C.c_int64 * 2)()
++        self._check(
++            self.lib.gm_eval(
++                self.h,
++                values.ctypes.data,
++                n,
++                self.pos,
++                mode,
++                doc,
++                all_logits,
++                logits.ctypes.data,
++                logits.size,
++                counters,
++            )
++        )
++        self.checked += counters[0]
++        self.hidden += counters[1]
++        self.pos += n
++        if not np.isfinite(logits).all():
++            raise FloatingPointError("Non-finite model output")
++        return logits
++
++    def state_size(self):
++        n = C.c_size_t()
++        self._check(self.lib.gm_size(self.h, C.byref(n)))
++        return n.value
++
++    def snapshot(self):
++        n = self.state_size()
++        if not 0 < n <= MAX_STATE:
++            raise ValueError("State exceeds the bounded reader limit")
++        data = bytearray(n)
++        self._check(self.lib.gm_save(self.h, (C.c_ubyte * n).from_buffer(data), n))
++        return data
++
++    def restore(self, data, pos):
++        n = len(data)
++        if not (0 < n <= MAX_STATE and 0 < pos <= self.max_positions):
++            raise ValueError("Invalid state")
++        if not self.bounded:
++            self.begin()
++        self._check(self.lib.gm_restore(self.h, (C.c_ubyte * n).from_buffer(data), n, pos))
++        self.pos = pos
++        self.checked = self.hidden = 0
++
++    def encode(self, text, add_special_tokens=False):
++        if add_special_tokens:
++            raise ValueError("The prompt already includes special tokens")
++        raw = text.encode("utf8")
++        if len(raw) > 64 * 1024 * 1024:
++            raise ValueError("Input exceeds 64 MiB")
++        count = C.c_int()
++        size = min(len(raw) + 16, self.max_positions + 1)
++        for _ in range(2):
++            data = np.empty(size, np.int32)
++            self._check(
++                self.lib.gm_encode(self.h, raw, len(raw), data.ctypes.data, size, C.byref(count))
++            )
++            if 0 <= count.value <= self.max_positions:
++                return SimpleNamespace(ids=data[: count.value].tolist())
++            size = -count.value
++            if not 0 < size <= self.max_positions:
++                break
++        raise ValueError("Text exceeds the model context")
++
++    def decode(self, tokens, skip_special_tokens=True):
++        if len(tokens) == 0:
++            return ""
++        ids = np.ascontiguousarray(tokens, dtype=np.int32)
++        if ids.ndim != 1 or ids.size > self.max_positions:
++            raise ValueError("Invalid token array")
++        count = C.c_int()
++        size = max(128, ids.size * 8)
++        for _ in range(2):
++            buf = C.create_string_buffer(size)
++            self._check(
++                self.lib.gm_decode(
++                    self.h,
++                    ids.ctypes.data,
++                    ids.size,
++                    buf,
++                    size,
++                    skip_special_tokens,
++                    C.byref(count),
++                )
++            )
++            if count.value >= 0:
++                return buf.raw[: count.value].decode("utf-8", "replace")
++            size = -count.value
++            if size > 64 * 1024 * 1024:
++                break
++        raise ValueError("Text is too long to decode")
+diff --git a/tools/glimmer/gmr/policy.py b/tools/glimmer/gmr/policy.py
+new file mode 100644
+--- /dev/null
++++ b/tools/glimmer/gmr/policy.py
+@@ -0,0 +1,268 @@
++"""Greedy text generation with optional bounded excerpt selection."""
++
++from __future__ import annotations
++from dataclasses import dataclass
++import collections
++import copy
++import math
++import re
++import numpy as np
++from .archive import labels as identifiers, _flat
++from .ranking import terms, rank_source
++
++POLICIES = ("focused", "previous", "history", "open", "recent", "earlier", "previous_focused")
++
++
++EOS = frozenset({200001, 200007, 200008})
++
++
++def question_tokens(ids):
++    for i, token in enumerate(ids):
++        if int(token) in EOS:
++            return ids[:i]
++    return ids
++
++
++def evidence(s, query, amount=1.0):
++    """Choose whole source windows representative of a highly repetitive tail.
++    Use windows from the current ring only. Keep their order, multiplicities,
++    reserving the reread for body spans when an instruction is already pinned.
++    """
++    tok = s.tokenizer
++    if s.pos < 4096:
++        return []
++    tail = np.roll(_flat(s.ring_tok), -(s.pos % len(s.ring_tok))).tolist()
++    assert len(tail) == 4096
++    text = tok.decode(tail, skip_special_tokens=False)
++    vocab = collections.Counter(terms(text))
++    count = sum(vocab.values())
++    if count < 120 or len(vocab) < 4 or max(vocab.values()) < 0.12 * count:
++        return []
++    # Suppress for questions about a specific key or a person.
++    q = tok.decode(query, skip_special_tokens=True)
++    if identifiers(q):
++        return []
++    # Use overlap between instruction and question, not dataset labels.
++    prompt = s.retrieve(query)
++    if not (0 < len(prompt) <= 24) or len(set(terms(tok.decode(prompt))) & set(terms(q))) < 2:
++        return []
++    if any(i >= 200000 for i in prompt):
++        return []
++    # A power transform can concentrate a diffuse distribution without selecting
++    # a fixed number of words. No text is constructed from the term histogram.
++    p = {w: (c / count) ** amount for w, c in vocab.items() if c >= 3}
++    norm = sum(p.values())
++    if not norm:
++        return []
++    p = {w: v / norm for w, v in p.items()}
++    windows = []
++    edge = {
++        j for j, i in enumerate(tail) if tok.decode([i], skip_special_tokens=False)[:1].isspace()
++    }
++    for j in range(0, len(tail) - 24, 2):
++        if j not in edge or j + 24 not in edge:
++            continue
++        ids = tail[j : j + 24]
++        if any(i < 0 or i >= 200000 for i in ids):
++            continue
++        w = collections.Counter(terms(tok.decode(ids, skip_special_tokens=False)))
++        # Aligned windows start and end at word boundaries.
++        if sum(w.values()) < 3:
++            continue
++        windows.append((j, w))
++    if len(windows) < 6:
++        return []
++    got = collections.Counter()
++    chosen = []
++    for iteration in range(6):
++
++        def loss(entry):
++            j, h = entry
++            den = sum(got.values()) + sum(h.values())
++            # Incremental squared Hellinger distance up to common constants.
++            value = sum(
++                math.sqrt(p.get(w, 0)) * (math.sqrt(got[w] + f) - math.sqrt(got[w]))
++                for w, f in h.items()
++            )
++            return (-(current + value) / math.sqrt(den), j)
++
++        current = sum(math.sqrt(p.get(w, 0) * f) for w, f in got.items())
++        choices = [e for e in windows if all(abs(e[0] - c) >= 24 for c in chosen)]
++        if not choices:
++            return []
++        j, w = min(choices, key=loss)
++        chosen.append(j)
++        got.update(w)
++    return [v for j in sorted(chosen) for v in tail[j : j + 24]]
++
++
++def options(s, query, amount):
++    """Read a connected component if unambiguous, otherwise use source windows."""
++    if s.pos < 4096:
++        return [], "default"
++    found = s.related(query)
++    if found:
++        return list(map(int, found)), "linked"
++    # Avoid oversampling recent text while at least half of the history
++    # is still represented individually by ring and pinned positions.
++    # This uses only cache geometry and causal position, never a task label.
++    capacity = len(s.ring_tok) + s.cfg.pins
++    if amount and 2 * capacity < s.pos:
++        more = evidence(s, query, amount)
++        if more:
++            return more, "sample"
++    return list(map(int, s.retrieve(query))), "default"
++
++
++def lexical(tok, query, replay, kind):
++    """Optional lexical prior. No order, counts or reference answers used.
++    Includes all rare non-numeric identifiers, even distractors in a record.
++    """
++    if kind != "linked":
++        return ()
++    q = tok.decode(query, skip_special_tokens=True)
++    if re.search(r"\b(explain|why|reason|describe|derive|calculate|summarize|compare)\b", q, re.I):
++        return ()
++    if not re.search(r"\b(list|all|which|identify|enumerate|names|who|extract)\b", q, re.I):
++        return ()
++    words = identifiers(tok.decode(replay, skip_special_tokens=False)) - identifiers(q)
++    words = {w for w in words if not w.isdecimal() and any(x.isalpha() for x in w)}
++    if not 2 <= len(words) <= 24:
++        return ()
++    entries = []
++    for w in sorted(words):
++        paths = []
++        for lead in ("", " "):
++            encoded = tok.encode(lead + w, add_special_tokens=False)
++            ids = tuple(getattr(encoded, "ids", encoded))
++            if not (ids and len(ids) <= 20 and all(0 <= j < 200000 for j in ids)):
++                break
++            if tok.decode(list(ids), skip_special_tokens=False) != lead + w:
++                break
++            paths.append(ids)
++        if len(paths) == 2:
++            entries.append((w, tuple(paths)))
++    return tuple(entries) if len(entries) > 1 else ()
++
++
++def prefer(logits, emitted, tok, entries, gain, mode="start"):
++    """Add a soft finite preference. Never force a token or a stopping point."""
++    if not entries or not gain:
++        return logits
++    if mode == "start" and emitted and len(emitted) > 20:
++        return logits
++    active = set()
++    text = tok.decode(emitted, skip_special_tokens=False) if emitted else ""
++    for w, paths in entries:
++        if re.search(r"(?<!\w)" + re.escape(w) + r"(?!\w)", text):
++            continue
++        for path in paths:
++            if not text.strip():
++                if path == paths[0]:
++                    active.add(path[0])
++                continue
++            if (
++                mode == "list"
++                and path == paths[int(not text[-1].isspace())]
++                and text.rstrip().endswith((",", ":", ";", "\u3001"))
++            ):
++                active.add(path[0])
++            for i in range(1, min(len(path), len(emitted) + 1)):
++                if tuple(emitted[-i:]) == path[:i] and (
++                    mode == "list"
++                    or not tok.decode(emitted[:-i], skip_special_tokens=False).strip()
++                ):
++                    active.add(path[i])
++    if not active:
++        return logits
++    ids = sorted(active)
++    y = logits.copy()
++    y[..., ids] += gain
++    return y
++
++
++@dataclass(frozen=True)
++class Answer:
++    text: str
++    tokens: tuple[int, ...]
++    policy: str
++    selection: str
++    reread_tokens: int
++    offsets: tuple[int, ...]
++    restricted_recent: bool
++    name_bias: bool
++    biased_steps: int
++    stopped: bool
++    document_tokens: int
++    state_bytes: int
++    reread_ids: tuple[int, ...]
++    first_logits_sha256: str
++
++
++def _include_boundary(s, lookup, limit):
++    # Simulate eviction on a private copy before reread/question/generation
++    # can push a relevant fact out of the global window. Never index a question.
++    shadow = copy.copy(s)
++    shadow._mem = s._mem.copy()
++    at = s.pos % len(s.ring_tok)
++    ids = np.roll(s.ring_tok, -at)
++    surprise = np.roll(s.ring_surp, -at)
++    amount = min(len(ids), len(lookup) + 144 + limit + 32)
++    shadow._archive_evicted(ids, surprise, surprise[:amount], None, s.pos - len(ids), amount)
++    if s.body_start:
++        rows = shadow._mem[:-1]
++        counts = (rows["ids"] >= 0).sum(axis=1)
++        before = rows["end_pos"] - counts < s.body_start
++        rows["ids"][before] = -1
++        rows["end_pos"][before] = 0
++    return list(map(int, shadow.retrieve(lookup)))
++
++
++def _check_recent(s, replay):
++    # Do not hide a recent mention that did not fit a short linked record.
++    tok = s.tokenizer
++    known = tok.decode(replay, skip_special_tokens=False).splitlines(keepends=True)
++    wanted = identifiers("".join(known))
++    tail = np.roll(s.ring_tok, -(s.pos % len(s.ring_tok))).tolist()
++    lines = tok.decode(tail, skip_special_tokens=False).splitlines(keepends=True)
++    for line in reversed(lines):
++        if line in known or not (identifiers(line) & wanted):
++            continue
++        # Prefer the newer whole line if it is an exact span of source IDs.
++        ids = list(tok.encode(line, add_special_tokens=False).ids)
++        if 0 < len(ids) <= 144 and any(
++            tail[i : i + len(ids)] == ids for i in range(len(tail) - len(ids) + 1)
++            if tail[i] == ids[0]
++        ):
++            return (replay if len(ids) + len(replay) <= 144 else []) + ids
++        return []
++    return None
++
++
++def select(s, query, mode, limit=128):
++    if mode not in POLICIES:
++        raise ValueError(f"Unknown policy {mode}")
++    s.raw_lookup = mode == "earlier"
++    lookup = query if s.raw_lookup else question_tokens(query)
++    replay, kind = options(s, lookup, 1.3)
++    if kind == "default" and s.pos >= 4096 and not s.raw_lookup:
++        replay = _include_boundary(s, lookup, limit)
++    if kind == "linked":
++        combined = _check_recent(s, replay)
++        if combined is not None:
++            replay, kind = combined, "recent-mention"
++    offsets = ()
++    if mode in ("recent", "history", "focused", "open"):
++        replay, offsets = rank_source(s, replay, kind, 1.3, mode)
++    if len(replay) > 144:
++        raise RuntimeError("Reread size exceeded")
++    prior = lexical(s.tokenizer, lookup, replay, kind)
++    scope = None
++    if s.pos >= 4280:
++        if kind == "linked":
++            scope = (s.pos, True)
++        if kind == "sample":
++            scope = (s.pos, bool((offsets and mode == "focused") or mode == "previous_focused"))
++            if offsets and mode == "open":
++                scope = None
++    return replay, kind, offsets, prior, scope
+diff --git a/tools/glimmer/gmr/ranking.py b/tools/glimmer/gmr/ranking.py
+new file mode 100644
+--- /dev/null
++++ b/tools/glimmer/gmr/ranking.py
+@@ -0,0 +1,280 @@
++"""Reread six disjoint, unmodified slices of text in chronological order."""
++
++from .archive import _flat
++import collections
++import re
++import numpy as np
++
++
++def terms(text):
++    return re.findall(r"[^\W\d_]{3,}", text.casefold())
++
++
++def select(tok, tail, amount=1.3, rounds=2):
++    """Return six ordered disjoint ranges of original tokens, or abstain.
++    Measures rank on every frequent word, irrespective of the question or target count.
++    Caller must gate retrieval and fall back to the unmodified readout on abstention.
++    """
++    if len(tail) != 4096 or not 0.5 <= amount <= 2.5 or rounds not in (0, 1, 2):
++        return ()
++    text = tok.decode(tail, skip_special_tokens=False)
++    c = collections.Counter(terms(text))
++    total = sum(c.values())
++    if total < 120 or len(c) < 4 or max(c.values()) < 0.12 * total:
++        return ()
++    # Only distinct, non-negligible frequency levels need an ordering preference.
++    vocab = sorted(c, key=lambda x: (-c[x], x))
++    if len(vocab) > 256:
++        return ()
++    counts = np.array([c[w] for w in vocab], np.float64)
++    head = int((counts >= max(0.03 * total, 3)).sum())
++    if head < 2 or head > 16:
++        return ()
++    # Large shifts in the frequent vocabulary make extrapolating a tail ordering unsafe.
++    halves = [
++        collections.Counter(terms(tok.decode(x, skip_special_tokens=False)))
++        for x in (tail[:2048], tail[2048:])
++    ]
++    if any(sum(h.values()) < 48 for h in halves):
++        return ()
++    for w in vocab[:head]:
++        if (
++            abs(halves[0][w] / sum(halves[0].values()) - halves[1][w] / sum(halves[1].values()))
++            > 0.12
++        ):
++            return ()
++    space = {j: tok.decode([j], skip_special_tokens=False)[:1].isspace() for j in set(tail)}
++    stops = np.cumsum([0] + [int(i < 0 or i >= 200000) for i in tail])
++    starts = []
++    rows = []
++    pos = {w: i for i, w in enumerate(vocab)}
++    for j in range(len(tail) - 24):
++        if not space[tail[j]] or not space[tail[j + 24]] or stops[j] != stops[j + 24]:
++            continue
++        chunk = terms(tok.decode(tail[j : j + 24], skip_special_tokens=False))
++        if len(chunk) < 3 or any(w not in pos for w in chunk):
++            continue
++        row = np.zeros(len(pos), np.int16)
++        for w in chunk:
++            row[pos[w]] += 1
++        starts.append(j)
++        rows.append(row)
++    if len(starts) < 6:
++        return ()
++    x = np.array(starts)
++    m = np.stack(rows)
++    weights = counts**amount
++    weights = np.sqrt(weights / weights.sum())
++    cuts = np.flatnonzero((counts[:-1] > counts[1:]) & (np.arange(len(counts) - 1) < head))
++    if not len(cuts):
++        return ()
++    certainty = np.minimum(
++        1.0, (counts[cuts] - counts[cuts + 1]) / np.sqrt(counts[cuts] + counts[cuts + 1])
++    )
++    importance = np.sqrt(counts[cuts] / total) * (0.25 + 0.75 * certainty)
++
++    def choose(fixed):
++        legal = np.ones(len(x), bool)
++        for j in fixed:
++            legal &= np.abs(x - x[j]) >= 24
++        use = np.flatnonzero(legal)
++        if not len(use):
++            return None
++        a = m[use] + (m[fixed].sum(axis=0) if fixed else 0)
++        # Penalize lost order among frequent levels and spurious promotions.
++        # The regularizer maintains the full histogram's shape.
++        low = np.minimum.accumulate(a[:, :head], axis=1)[:, cuts]
++        high = np.maximum.accumulate(a[:, ::-1], axis=1)[:, ::-1][:, cuts + 1]
++        target = 1.0 + (len(fixed) >= 4) * certainty
++        loss = np.maximum(0.0, target - low + high) @ importance
++        dist = 1.0 - np.sqrt(a.astype(np.float64)) @ weights / np.sqrt(a.sum(axis=1))
++        return int(use[np.argmin(loss + 2.0 * dist)])
++
++    chosen = []
++    for j in range(6):
++        at = choose(chosen)
++        if at is None:
++            return ()
++        chosen.append(at)
++    for j in range(rounds):
++        old = set(chosen)
++        for i in range(6):
++            chosen[i] = choose(chosen[:i] + chosen[i + 1 :])
++        if set(chosen) == old:
++            break
++    starts = sorted(int(x[j]) for j in chosen)
++    assert len(starts) == 6 and all(a + 24 <= b for a, b in zip(starts, starts[1:]))
++    return tuple(starts)
++
++
++def gather(tail, starts):
++    if not starts:
++        return []
++    if (
++        len(starts) != 6
++        or any(not 0 <= j <= len(tail) - 24 for j in starts)
++        or any(a + 24 > b for a, b in zip(starts, starts[1:]))
++    ):
++        raise ValueError("invalid source slices")
++    out = [int(t) for j in starts for t in tail[j : j + 24]]
++    if len(out) != 144 or any(t >= 200000 or t < 0 for t in out):
++        raise ValueError("invalid source token")
++    return out
++
++
++def intervals(table, stop):
++    if len(table) > 4096 or stop < 0:
++        raise ValueError("archive size")
++    rows = []
++    for r in table:
++        end = int(r["end_pos"])
++        ids = r["ids"]
++        if len(ids) != 24:
++            raise ValueError("unexpected row width")
++        if ids[0] < 0 or min(ids) < 0 or max(ids) >= 200000:
++            continue
++        if not 24 <= end <= stop:
++            raise ValueError("outside evicted prefix")
++        rows.append((end - 24, list(map(int, ids))))
++    base = -1
++    seq = []
++    for start, data in sorted(rows):
++        if start > base + len(seq):
++            if seq:
++                yield base, seq
++            base = start
++            seq = data
++            continue
++        overlap = base + len(seq) - start
++        if not (0 <= overlap <= 24):
++            raise ValueError("invalid overlap length")
++        if overlap and seq[-overlap:] != data[:overlap]:
++            raise ValueError("inconsistent archive")
++        seq.extend(data[overlap:])
++    if seq:
++        yield base, seq
++
++
++def choose(tok, table, tail, seen, amount=1.3, *, reweight=False):
++    if len(tail) != 4096 or seen < 4096 or not 0.5 <= amount <= 2.5:
++        return (), []
++    spans = [*intervals(table, seen - 4096), (seen - 4096, tail)]
++    # Use only complete words to estimate the frequency distribution.
++    counts = collections.Counter()
++    retained = sum(len(seq) for _, seq in spans[:-1])
++    for pos, seq in spans:
++        if reweight and pos == seen - 4096 and retained >= len(tail):
++            # The archived prefix and exact suffix have different sampling fractions.
++            # Inverse coverage is an estimate, not an unbiasedness guarantee.
++            factor = (seen - len(tail)) / retained
++            counts = collections.Counter({w: n * factor for w, n in counts.items()})
++        text = tok.decode(seq, skip_special_tokens=False)
++        counts.update(terms(re.sub(r"^\S*|\S*$", "", text)))
++    mass = sum(counts.values())
++    if mass < 120 or not 4 <= len(counts) <= 512 or max(counts.values()) < 0.12 * mass:
++        return (), []
++    if any(x < 0 or x >= 200000 for x in tail):
++        return (), []
++    vocab = sorted(counts, key=lambda w: (-counts[w], w))
++    idx = {w: i for i, w in enumerate(vocab)}
++    base = np.array([counts[w] for w in vocab], np.float64)
++    head = int((base >= 0.025 * mass).sum())
++    if not 2 <= head <= 16:
++        return (), []
++    cut = np.flatnonzero((base[:-1] > base[1:]) & (np.arange(len(base) - 1) < head))
++    if not len(cut):
++        return (), []
++    freq = base / mass
++    strength = np.minimum(1.0, (base[cut] - base[cut + 1]) / np.sqrt(base[cut] + base[cut + 1]))
++    weight = (strength * 0.7 + 0.3) * np.sqrt(freq[cut])
++    shapes = np.sqrt(freq**amount / np.sum(freq**amount))
++    space = {
++        j: tok.decode([int(j)], skip_special_tokens=False)[:1].isspace()
++        for j in set(x for _, s in spans for x in s)
++    }
++    # Bound scratch memory. Thin across positions, not by predicted answers.
++    cand = [
++        (pos + j, i, j)
++        for i, (pos, seq) in enumerate(spans)
++        for j in range(len(seq) - 24)
++        if space[seq[j]] and space[seq[j + 24]]
++    ]
++    if len(cand) > 2560:
++        cand = [cand[i] for i in np.linspace(0, len(cand) - 1, 2560, dtype=int)]
++    m = np.zeros((len(cand), len(vocab)), np.int16)
++    keep = []
++    for t, (start, k, j) in enumerate(cand):
++        words = terms(tok.decode(spans[k][1][j : j + 24], skip_special_tokens=False))
++        if len(words) < 3 or any(w not in idx for w in words):
++            continue
++        for w in words:
++            m[t, idx[w]] += 1
++        keep.append(t)
++    if len(keep) < 6:
++        return (), []
++    cand = [cand[j] for j in keep]
++    m = m[keep]
++    x = np.asarray([j for j, _, _ in cand])
++
++    def step(fixed):
++        ok = np.ones(len(x), bool)
++        for t in fixed:
++            ok &= np.abs(x - x[t]) >= 24
++        avail = np.flatnonzero(ok)
++        if not len(avail):
++            return None
++        a = m[avail] + (m[fixed].sum(axis=0) if fixed else 0)
++        lower = np.minimum.accumulate(a[:, :head], axis=1)[:, cut]
++        upper = np.maximum.accumulate(a[:, ::-1], axis=1)[:, ::-1][:, cut + 1]
++        gap = lower - upper
++        violation = np.maximum(0.0, 1.0 - gap)
++        loss = violation @ weight
++        # Resolve near ties across the entire ranking before favoring larger margins.
++        shape = 1.0 - np.sqrt(a.astype(float)) @ shapes / np.sqrt(a.sum(axis=1))
++        bonus = np.clip(gap - 1.0, 0.0, 1.0) @ weight
++        return int(avail[np.argmin(loss + shape - 0.03 * bonus)])
++
++    slots = []
++    for j in range(6):
++        where = step(slots)
++        if where is None:
++            return (), []
++        slots.append(where)
++    for _ in range(3):
++        old = set(slots)
++        for j in range(6):
++            slots[j] = step(slots[:j] + slots[j + 1 :])
++        if old == set(slots):
++            break
++    offsets = []
++    out = []
++    for index in sorted(slots):
++        p, k, j = cand[index]
++        offsets.append(p)
++        out.extend(spans[k][1][j : j + 24])
++    assert len(out) == 144 and all(a + 24 <= b for a, b in zip(offsets, offsets[1:]))
++    return tuple(offsets), list(map(int, out))
++
++
++def rank_source(s, replay, kind, amount, mode):
++    if mode not in ("recent", "history", "focused", "open"):
++        raise ValueError("unexpected method")
++    if kind != "sample":
++        return replay, ()
++    assert s.pos > 4096 and len(replay) == 144
++    tail = np.roll(_flat(s.ring_tok), -(s.pos % 4096)).astype(int).tolist()
++    if mode == "recent":
++        at = select(s.tokenizer, tail, amount=amount, rounds=0)
++        new = gather(tail, at)
++        offsets = tuple(s.pos - 4096 + t for t in at)
++    else:
++        offsets, new = choose(s.tokenizer, s._mem[:-1], tail, s.pos, amount=amount, reweight=True)
++    if not new:
++        return replay, ()
++    assert (
++        len(new) == 144
++        and len(offsets) == 6
++        and all(p + 24 <= n for p, n in zip(offsets, offsets[1:]))
++    )
++    assert offsets[0] >= 0 and offsets[-1] + 24 <= s.pos
++    return new, offsets
+diff --git a/tools/glimmer/gmr/reader.py b/tools/glimmer/gmr/reader.py
+new file mode 100644
+--- /dev/null
++++ b/tools/glimmer/gmr/reader.py
+@@ -0,0 +1,211 @@
++"""Bounded document ingestion and independent question decoding for Muse Glimmer GGUF."""
++
++from __future__ import annotations
++import hashlib
++from types import SimpleNamespace
++import numpy as np
++from .native import TILE, WINDOW, PINS, CAPACITY
++from .policy import Answer, EOS, prefer, question_tokens, select
++from .retrieval import PassageStore
++
++
++def salience(scores, targets):
++    """Surprise in bits and top-two ambiguity, computed from native logits."""
++    if not len(scores):
++        return np.empty(0, np.float32), np.empty(0, np.float32)
++    rows = np.arange(len(scores))
++    true = scores[rows, targets]
++    best = scores.argmax(1)
++    top = scores[rows, best]
++    scores[rows, best] = -np.inf
++    second = scores.max(1)
++    scores[rows, best] = top
++    scratch = scores - top[:, None]
++    denom = np.exp(scratch, out=scratch).sum(1, dtype=np.float32)
++    bits = np.maximum(0, (top - true) + np.log(denom)) / np.log(2.0)
++    p1 = 1 / denom
++    p2 = np.exp(second - top) * p1
++    m = np.clip(p1 + p2, 1e-6, 1)
++    q = np.clip(p2 / m, 1e-6, 1 - 1e-6)
++    h = -(q * np.log2(q) + (1 - q) * np.log2(1 - q))
++    return bits.astype(np.float32), (m * m * np.where(p2 >= 0.08, h, 0)).astype(np.float32)
++
++
++def routing(cs, cf, first, n):
++    """Use the lower median at clipped window edges, as in the original reader."""
++    m = n + 2
++    pad = np.pad(cs[: m + 16], (16, 0), constant_values=np.inf)
++    windows = np.lib.stride_tricks.sliding_window_view(pad, 33)
++    middle = (np.minimum(np.arange(m), 16) + 16) // 2
++    med = np.sort(windows, axis=1)[np.arange(m), middle].astype(np.float64)
++    noise = med > 12
++    x = np.maximum(0, cs[:m].astype(np.float64) - np.minimum(med, 4.5)) + 6 * cf[:m].astype(
++        np.float64
++    )
++    x[noise] = 0
++    b = np.pad(x, (2, 0))
++    nb = np.maximum.reduce([b[:n], b[1 : 1 + n], b[3 : 3 + n], b[4 : 4 + n]])
++    keep = np.arange(n) + first < 4
++    skip = noise[:n] & ~keep
++    w = (x[:n] + 0.65 * nb).astype(np.float32)
++    w[skip] = 0
++    w[keep] = 1e6
++    return w, skip
++
++
++def blocks(ids, start=0):
++    i = 0
++    while i < len(ids):
++        width = min(TILE, WINDOW - (start + i)) if start + i < WINDOW else TILE
++        yield ids[i : i + width]
++        i += width
++
++
++class Document(PassageStore):
++    """One sealed document per snapshot, many independent questions."""
++
++    def __init__(self, model):
++        super().__init__(model)
++        self.cfg = SimpleNamespace(pins=PINS)
++        self.pos = 0
++        self.body_start = 0
++        self.ring_tok = np.full(WINDOW, -1, dtype="<i4")
++        self.ring_surp = np.zeros(WINDOW, dtype="<f4")
++        self.ring_fork = np.zeros(WINDOW, dtype="<f4")
++        self.raw_lookup = False
++        self.kv = None
++
++    def related(self, query_ids):
++        return super().related(query_ids if self.raw_lookup else question_tokens(query_ids))
++
++    @property
++    def arrays(self):
++        return (self.ring_tok, self.ring_surp, self.ring_fork, self._mem)
++
++    def state_bytes(self):
++        return len(self.kv) + sum(a.nbytes for a in self.arrays)
++
++    def ingest(self, ids, progress=None):
++        model = self.tokenizer
++        if self.pos or self.kv is not None:
++            raise ValueError("Use a fresh document")
++        if not 0 < len(ids) <= model.max_positions:
++            raise ValueError("Invalid document length")
++        # The model sees the complete conversation. The fallback passage search
++        # may only replay the body of the user turn, not a system instruction.
++        if ids[0] == 200000:
++            marker = model.encode("<|start|>user<|message|>", add_special_tokens=False).ids
++            for j in range(min(len(ids), WINDOW) - len(marker) + 1):
++                if list(ids[j : j + len(marker)]) == marker:
++                    self.body_start = j + len(marker)
++                    break
++        model.begin()
++        prev = None
++        for block in blocks(ids):
++            n = len(block)
++            if self.pos >= WINDOW:
++                first = self.pos - WINDOW
++                cs, cf, ct = (
++                    np.roll(a, -(first % WINDOW))
++                    for a in (self.ring_surp, self.ring_fork, self.ring_tok)
++                )
++                w, noisy = routing(cs, cf, first, n)
++                self._archive_evicted(ct, cs, w, noisy, first, n)
++            scores = model.push(block, True)
++            slot = (np.arange(n) + self.pos) % WINDOW
++            self.ring_tok[slot] = block
++            if prev is not None:
++                surprise, fork = salience(prev, [block[0]])
++                self.ring_surp[slot[0]] = surprise[0]
++                self.ring_fork[slot[0]] = fork[0]
++            surprise, fork = salience(scores[:-1], block[1:])
++            self.ring_surp[slot[1:]] = surprise
++            self.ring_fork[slot[1:]] = fork
++            prev = scores[-1:].copy()
++            del scores
++            self.pos += n
++            if progress is not None:
++                progress(self.pos, len(ids))
++        self.kv = model.snapshot()
++        return self
++
++    def restart(self):
++        if self.kv is None or self.pos <= 0:
++            raise ValueError("No document to restart")
++        self.tokenizer.restore(self.kv, self.pos)
++
++
++def _generate(model, query, limit, mode, pos, size, kind, replay, offsets, prior, scope):
++    if not len(query) or not 1 <= limit <= 4096:
++        raise ValueError("Provide a question and a budget of 1 to 4096 tokens")
++    if pos + len(replay) + len(query) + limit - 1 > model.max_positions:
++        raise ValueError("Document, excerpts, question and answer exceed the context limit")
++    for seq in (replay, query):
++        for chunk in blocks(seq, model.pos):
++            row = model.push(chunk, False, scope)
++    first = hashlib.sha256(row.astype("<f4", copy=False).tobytes()).hexdigest()
++    tokens = []
++    changed = 0
++    for step in range(limit):
++        logits = prefer(row, tokens, model, prior, 6, "start")
++        token = int(logits.argmax())
++        if logits is not row:
++            changed += int(token != int(row.argmax()))
++        tokens.append(token)
++        if token in EOS or step + 1 == limit:
++            break
++        row = model.push([token], False, scope)
++    if model.pos != pos + len(replay) + len(query) + len(tokens) - 1:
++        raise RuntimeError("Incorrect position after decoding")
++    stopped = tokens[-1] in EOS
++    text = model.decode(tokens[:-1] if stopped else tokens, skip_special_tokens=False)
++    return Answer(
++        text,
++        tuple(tokens),
++        mode,
++        kind,
++        len(replay),
++        tuple(map(int, offsets)),
++        bool(scope and scope[1]),
++        bool(prior),
++        changed,
++        stopped,
++        pos,
++        size,
++        tuple(map(int, replay)),
++        first,
++    )
++
++
++def answer(document, query, limit=128, mode="focused", *, name_bias=True):
++    replay, kind, offsets, prior, scope = select(document, query, mode, limit)
++    document.restart()
++    return _generate(
++        document.tokenizer,
++        query,
++        limit,
++        mode,
++        document.pos,
++        document.state_bytes(),
++        kind,
++        replay,
++        offsets,
++        prior if name_bias else (),
++        scope,
++    )
++
++
++def standard(model, ids, query, limit=128, progress=None):
++    needed = len(ids) + len(query) + limit - 1
++    if not len(ids) or needed > model.max_positions or not 1 <= limit <= 4096:
++        raise ValueError("Invalid full-attention context length")
++    model.begin(
++        standard_capacity=min(model.max_positions, max(CAPACITY, ((needed + 255) // 256) * 256))
++    )
++    for chunk in blocks(ids):
++        model.push(chunk)
++        if progress is not None:
++            progress(model.pos, len(ids))
++    return _generate(
++        model, query, limit, "standard", len(ids), model.state_size(), "standard", [], (), (), None
++    )
+diff --git a/tools/glimmer/gmr/retrieval.py b/tools/glimmer/gmr/retrieval.py
+new file mode 100644
+--- /dev/null
++++ b/tools/glimmer/gmr/retrieval.py
+@@ -0,0 +1,244 @@
++"""Question-time lookup. Never join a row across a gap in the source."""
++
++from __future__ import annotations
++from collections import defaultdict
++import re
++import numpy as np
++from .archive import Archive, _flat, labels
++
++_WORD = re.compile(r"[^\W_]+", re.UNICODE)
++
++
++def single_match(ids, query):
++    """Return the only row with the longest exact run of at least five IDs.
++
++    Includes all query positions. A tied maximum across rows, a short match,
++    or an empty query always falls back to the unchanged ranked retrieval.
++    """
++    q = [int(x) for x in _flat(query) if int(x) >= 0]
++    n, width = ids.shape
++    if len(q) < 5 or not n or width < 5:
++        return None
++    best = np.zeros(n, np.int32)
++    for i in range(len(q) - 4):
++        r, c = np.nonzero(ids[:, : width - 4] == q[i])
++        for length in range(2, min(len(q) - i, width) + 1):
++            if not r.size:
++                break
++            valid = c + length <= width
++            r, c = r[valid], c[valid]
++            valid = ids[r, c + length - 1] == q[i + length - 1]
++            r, c = r[valid], c[valid]
++            if length >= 5 and r.size:
++                best[r] = np.maximum(best[r], length)
++    matches = np.flatnonzero(best == best.max())
++    if matches.size == 1 and best[matches[0]] >= 5:
++        return int(matches[0])
++    return None
++
++
++def _names(text):
++    """Maximal sequences of capitalized words. Punctuation ends a sequence."""
++    span = []
++    end = 0
++    for m in _WORD.finditer(text):
++        w = m.group()
++        proper = w[0].isupper()
++        if span and (not proper or not text[end : m.start()].isspace()):
++            if len(span) >= 2:
++                yield tuple(span)
++            span = []
++        if proper:
++            span.append(w)
++        end = m.end()
++    if len(span) >= 2:
++        yield tuple(span)
++
++
++def _first_name(s):
++    if not s or not s[0].isupper():
++        return None
++    end = 0
++    words = []
++    for m in _WORD.finditer(s):
++        if not m.group()[0].isupper() or (words and not s[end : m.start()].isspace()):
++            break
++        words.append(m.group())
++        end = m.end()
++    return tuple(words) if len(words) >= 2 else None
++
++
++def unique_initial(rows, tok, query):
++    """Only consider an exact, complete multiword name in a single stored row.
++
++    Compare decoded words. Encoding the first word without a space is just an
++    index into the existing ID matrix. A prefix of a longer name is not a hit.
++    """
++    q = [int(i) for i in _flat(query) if int(i) >= 0]
++    if not q:
++        return None
++    wanted = set(_names(tok.decode(q, skip_special_tokens=False)))
++    if not wanted:
++        return None
++    first = {a[0] for a in wanted}
++    heads = [tok.encode(w, add_special_tokens=False).ids for w in sorted(first)]
++    candidates = np.flatnonzero(np.isin(rows[:, 0], [x[0] for x in heads if x]))
++    winner = None
++    for j in candidates:
++        row = rows[j]
++        s = tok.decode(row[row >= 0].astype(int).tolist(), skip_special_tokens=False)
++        if _first_name(s) in wanted:
++            if winner is not None:
++                return None
++            winner = int(j)
++    return winner
++
++
++def refine(rows, tok, query, previous):
++    # Preserve the existing one-row decisions and all ambiguous cases.
++    if len(previous) <= rows.shape[1]:
++        return previous
++    j = unique_initial(rows, tok, query)
++    if j is None:
++        return previous
++    return rows[j][rows[j] >= 0].astype(int).tolist()
++
++
++def valid_ids(ids):
++    return [int(x) for x in ids if x >= 0]
++
++
++def records(mem, tail, seen, tok):
++    """Include a row straddling the archive boundary. No future input."""
++    width = mem["ids"].shape[1]
++    boundary = seen - len(tail)
++    for r in mem[:-1]:
++        if r["ids"][0] < 0 or r["partial"]:
++            continue
++        ids = valid_ids(r["ids"])
++        end = int(r["end_pos"])
++        if 0 <= end - len(ids) < end <= boundary:
++            yield end, ids
++    pending = mem[-1]
++    ids = valid_ids(pending["ids"])
++    skip = bool(pending["priority"] < 0 or pending["partial"])
++    if int(pending["end_pos"]) != boundary:
++        if ids:
++            skip = True
++        ids = []
++    for j, v in enumerate(tail):
++        v = int(v)
++        if not skip:
++            ids.append(v)
++        if "\n" in tok.decode([v], skip_special_tokens=False):
++            if not skip and 0 < len(ids) <= width:
++                yield boundary + j + 1, ids
++            skip = False
++            ids = []
++        elif len(ids) >= width:
++            skip = True
++            ids = []
++    if ids and not skip:
++        yield seen, ids
++
++
++def related(rows, query, tok, budget=144):
++    wanted = labels(tok.decode(query, skip_special_tokens=True))
++    if not wanted:
++        return []
++    items = {}
++    index = defaultdict(set)
++    columns = defaultdict(set)
++    for end, ids in rows:
++        if not 0 < len(ids) <= 24 or any(j >= 200000 or j < 0 for j in ids):
++            continue
++        text = tok.decode(ids, skip_special_tokens=False)
++        # Never follow a partial word or splice two adjacent lines.
++        if not text.endswith("\n") or "\n" in text.rstrip("\r\n") or "<|" in text:
++            continue
++        if end in items:
++            continue
++        keys = labels(text)
++        if len(keys) < 2:
++            continue
++        items[end] = (list(map(int, ids)), keys)
++        first = text.strip().split()[0].strip("[]():")
++        if first in keys:
++            columns[first].add(end)
++        for key in keys:
++            index[key].add(end)
++    # A shared timestamp or logging header is not a join key.
++    # Suppress pure header columns, but not the queried identifier itself.
++    for key, r in columns.items():
++        if len(r) > 1 and r == index[key] and key.isalpha() and key.isupper() and key not in wanted:
++            index[key].clear()
++    pivots = [key for key in wanted if 1 <= len(index[key]) <= 3]
++    if len(pivots) != 1:
++        return []
++    roots = set(index[pivots[0]])
++    chosen = set(roots)
++    todo = sorted(roots)
++    cost = sum(len(items[x][0]) for x in roots)
++    if cost > budget:
++        return []
++    while todo:
++        p = todo.pop()
++        for key in items[p][1] - wanted:
++            if len(index[key]) > 3:
++                continue
++            for j in index[key] - chosen:
++                chosen.add(j)
++                cost += len(items[j][0])
++                if cost > budget:
++                    return []
++                todo.append(j)
++    if len(chosen) < 2:
++        return []
++    if len(roots) > 1:
++        # Explicitly plural requests may follow a repeated root. Reject
++        # conflicting assignments or ambiguous scalar requests.
++        question = tok.decode(query, skip_special_tokens=True)
++        if not re.search(r"\b(all|list|enumerate|which)\b", question, re.I):
++            return []
++        for j in roots:
++            text = tok.decode(items[j][0], skip_special_tokens=False)
++            if "=" in text and pivots[0] in labels(text.split("=", 1)[0]):
++                return []
++    replay = []
++    prev = 0
++    for p in sorted(chosen):
++        ids, keys = items[p]
++        if p - len(ids) < prev:
++            return []
++        prev = p
++        replay.extend(ids)
++    return replay
++
++
++def connected(s, q):
++    if s.pos < 4096:
++        return []
++    tok = s.tokenizer
++    if not labels(tok.decode(q, skip_special_tokens=True)):
++        return []
++    tail = np.roll(_flat(s.ring_tok), -s.pos % 4096)
++    return related(records(s._mem, tail, s.pos, tok), q, tok)
++
++
++class PassageStore(Archive):
++    """Look up an intact record before falling back to lexical overlap."""
++
++    def related(self, query_ids):
++        return connected(self, [int(x) for x in _flat(query_ids) if x >= 0])
++
++    def retrieve(self, query_ids, k=6):
++        if k <= 0:
++            return []
++        found = self.related(query_ids)
++        if found:
++            return found
++        rows = self._mem[:-1]["ids"]
++        index = single_match(rows, query_ids)
++        if index is not None:
++            return rows[index][rows[index] >= 0].astype(int).tolist()
++        return refine(rows, self.tokenizer, query_ids, self._rank_by_overlap(query_ids, k))
+diff --git a/tools/glimmer/gmr/snapshot.py b/tools/glimmer/gmr/snapshot.py
+new file mode 100644
+--- /dev/null
++++ b/tools/glimmer/gmr/snapshot.py
+@@ -0,0 +1,193 @@
++"""Integrity-checked, model-specific document snapshots. Only open trusted files."""
++
++from __future__ import annotations
++import hashlib
++import json
++import os
++from pathlib import Path
++import struct
++import sys
++import tempfile
++import numpy as np
++from .native import ABI, CAPACITY, MAX_STATE, OFFICIAL, PINS, TILE, WINDOW
++from .reader import Document
++
++MAGIC = b"GMGGUF01"
++LIMIT = MAX_STATE + 2 * 1024 * 1024
++
++
++def _require(ok, description):
++    if not ok:
++        raise ValueError("Invalid GGUF snapshot: " + description)
++
++
++def _header(doc):
++    e = doc.tokenizer
++    return json.dumps(
++        dict(
++            abi=ABI,
++            model=e.identity,
++            shape=e.shape,
++            flash=e.flash,
++            capacity=CAPACITY,
++            tile=TILE,
++            window=WINDOW,
++            pins=PINS,
++            rows=doc.slots,
++            position=doc.pos,
++            body_start=doc.body_start,
++            layers=[i for i in range(e.shape[2]) if i % 4 == 3],
++            record_bytes=doc._mem.itemsize,
++        ),
++        sort_keys=True,
++        separators=(",", ":"),
++    ).encode()
++
++
++def _verify_arrays(doc):
++    t = doc.ring_tok
++    bound = min(doc.pos, WINDOW)
++    ns = doc.tokenizer.vocab_size
++    _require(np.all((t[:bound] >= 0) & (t[:bound] < ns)) and np.all(t[bound:] == -1), "token range")
++    _require(np.isfinite(doc.ring_surp).all() and np.isfinite(doc.ring_fork).all(), "token scores")
++    tab = doc._mem
++    _require(np.all(tab["partial"] <= 1), "passage boundaries")
++    _require(
++        np.isfinite(tab["priority"]).all() and np.all((tab["ids"] >= -1) & (tab["ids"] < ns)),
++        "passage values",
++    )
++    _require(
++        np.all((tab["end_pos"] >= 0) & (tab["end_pos"] <= max(0, doc.pos - WINDOW))),
++        "passage position",
++    )
++    # The last record is a partially filled passage. A full row would overrun the writer.
++    _require(tab["ids"][-1, -1] == -1, "pending passage length")
++
++
++def _verify_native(doc):
++    """Validate the private llama.cpp b13731 sequence layout before calling its reader."""
++    data = doc.kv
++    shape = doc.tokenizer.shape
++    _require(sys.byteorder == "little" and 0 < len(data) <= MAX_STATE, "platform or size")
++    offset = 0
++
++    def unpack(fmt):
++        nonlocal offset
++        fmt = "<" + fmt
++        n = struct.calcsize(fmt)
++        _require(offset + n <= len(data), "truncated native header")
++        value = struct.unpack_from(fmt, data, offset)
++        offset += n
++        return value
++
++    _require(unpack("II") == (2937339096, 0), "native version")
++    end = doc.pos
++    width = shape[5] * (128 if shape == OFFICIAL else 32)
++    for local in (False, True):
++        expected = min(end, shape[6] if local else WINDOW + PINS)
++        _require(unpack("II") == (1, expected), "cache length")
++        _require(offset + expected * 12 <= len(data), "truncated positions")
++        cells = np.frombuffer(data, dtype="<i4", count=expected * 3, offset=offset).reshape((-1, 3))
++        offset += expected * 12
++        _require(np.all(cells[:, 1] == 1) and np.all(cells[:, 2] == 0), "foreign sequence")
++        keep = 0 if local else min(expected, PINS)
++        positions = np.concatenate([np.arange(keep), np.arange(end - expected + keep, end)])
++        _require(np.array_equal(np.sort(cells[:, 0]), positions), "cache positions")
++        trans, layers, rk, rv = unpack("IIII")
++        _require(
++            trans in (0, 1)
++            and layers == (shape[7] if local else shape[2] - shape[7])
++            and rk == rv == 0,
++            "cache layout",
++        )
++        for value in (False, True):
++            for _ in range(layers):
++                if value and trans:
++                    _require(unpack("III") == (1, 2, width), "transposed value shape")
++                else:
++                    _require(unpack("IQ") == (1, width * 2), "key/value shape")
++                offset += expected * width * 2
++                _require(offset <= len(data), "truncated values")
++    _require(offset == len(data), "extra bytes")
++
++
++def check_destination(path):
++    path = Path(path)
++    if os.path.lexists(path):
++        raise FileExistsError(f"Snapshot already exists: {path}")
++    with tempfile.TemporaryDirectory(dir=path.parent) as d:
++        p = Path(d) / "check"
++        p.touch()
++        os.link(p, Path(d) / "other")
++
++
++def save(doc, path):
++    path = Path(path)
++    _require(doc.kv is not None and doc.pos > 0, "empty document")
++    _verify_arrays(doc)
++    _verify_native(doc)
++    header = _header(doc)
++    check_destination(path)
++    with tempfile.NamedTemporaryFile(mode="wb", dir=path.parent, prefix=".gmr-", delete=False) as f:
++        temp = Path(f.name)
++    try:
++        digest = hashlib.sha256()
++        with temp.open("wb") as out:
++            for part in (
++                MAGIC,
++                struct.pack("<I", len(header)),
++                header,
++                *(a.tobytes() for a in doc.arrays),
++                doc.kv,
++            ):
++                digest.update(part)
++                out.write(part)
++            out.write(digest.digest())
++            out.flush()
++            os.fsync(out.fileno())
++        os.link(temp, path)
++    finally:
++        temp.unlink(missing_ok=True)
++
++
++def load(model, path):
++    path = Path(path)
++    with path.open("rb") as f:
++        total = os.fstat(f.fileno()).st_size
++        _require(44 < total <= LIMIT, "file size")
++        digest = hashlib.sha256()
++
++        def take(n):
++            part = f.read(n)
++            _require(len(part) == n, "truncated file")
++            digest.update(part)
++            return part
++
++        _require(take(8) == MAGIC, "wrong format. Only GGUF reader files are supported")
++        n = struct.unpack("<I", take(4))[0]
++        _require(0 < n <= 4096, "header size")
++        header = take(n)
++        try:
++            info = json.loads(header)
++            pos = info["position"]
++            body_start = info["body_start"]
++        except (ValueError, KeyError, TypeError, RecursionError) as e:
++            raise ValueError("Invalid snapshot header") from e
++        _require(type(pos) is int and 0 < pos <= model.max_positions, "document length")
++        doc = Document(model)
++        doc.pos = pos
++        _require(type(body_start) is int and 0 <= body_start <= min(pos, WINDOW), "user turn")
++        doc.body_start = body_start
++        _require(_header(doc) == header, "wrong model, configuration or layer layout")
++        for a in doc.arrays:
++            a[:] = np.frombuffer(take(a.nbytes), dtype=a.dtype).reshape(a.shape)
++        remaining = total - 32 - f.tell()
++        _require(0 < remaining <= MAX_STATE, "cache size")
++        doc.kv = bytearray(remaining)
++        _require(f.readinto(doc.kv) == remaining, "truncated cache")
++        digest.update(doc.kv)
++        _require(f.read(32) == digest.digest() and not f.read(1), "checksum")
++    _verify_arrays(doc)
++    _verify_native(doc)
++    doc.restart()
++    return doc

@@ -1,0 +1,40 @@
+test,device,mode,expected,generated,reread_tokens,scope
+probe0,0,focused,COBALT,COBALT,11,1
+probe0,0,standard,COBALT,COBALT,0,0
+probe1,0,focused,AMBER,AMBER,10,1
+probe1,0,standard,AMBER,AMBER,0,0
+probe0,1,focused,COBALT,COBALT,11,1
+probe0,1,standard,COBALT,COBALT,0,0
+probe1,1,focused,AMBER,AMBER,10,1
+probe1,1,standard,AMBER,AMBER,0,0
+Japanese,1,focused,COBALT,COBALT,11,1
+Japanese,1,standard,COBALT,COBALT,0,0
+Japanese reload,1,focused,COBALT,COBALT,11,1
+boundary,1,focused,crimson,crimson,16,0
+boundary,1,standard,crimson,crimson,0,0
+update,1,focused,AMBER,AMBER,44,0
+update,1,standard,AMBER,AMBER,0,0
+restore probe0,1,focused,COBALT,COBALT,11,1
+restore probe0,1,no_mask_no_reread,COBALT,"Daily log.
+Routine note.
+Routine note.
+Routine note.
+Routine note.
+Routine note.
+Routine note.
+Routine note.
+Routine note.
+Routine note.
+Routine note.
+Routine note.
+Routine note.
+Routine note.
+Routine note.
+Routine note.
+Routine note",0,0
+restore probe0,1,reread_no_mask,COBALT,COBALT,11,0
+restore probe0,1,same_mask_no_reread,COBALT,Blue,0,1
+restore probe1,1,focused,AMBER,AMBER,10,1
+restore probe1,1,no_mask_no_reread,AMBER,Amber,0,0
+restore probe1,1,reread_no_mask,AMBER,AMBER,10,0
+restore probe1,1,same_mask_no_reread,AMBER,Blue,0,1

@@ -1,0 +1,3 @@
+case_id,device_index,scores,mismatches,saved_bytes,independent_answer_match,independent_kv_match,prefix_sha256
+12000,0,827588608,0,150439569,1,1,751f40435969c0076d3d605396deb1ed4eb159247a2211b59e062864d68e0fbe
+13000,1,827588608,0,150439569,1,1,cad64b179ea3ee80cbb5e2c29cf4725f88808f11110e7c9f977c83a6b6aeaff1
